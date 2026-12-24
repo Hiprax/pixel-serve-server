@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { optionsSchema, userDataSchema } from "./schema";
 
 describe("userDataSchema", () => {
@@ -119,6 +119,19 @@ describe("userDataSchema", () => {
   it("rejects quality above maximum", () => {
     expect(() => userDataSchema.parse({ quality: 101 })).toThrow();
   });
+
+  it.each(["width", "height", "quality"] as const)(
+    "rejects a %s inside the range that is not a whole number",
+    (field) => {
+      const result = userDataSchema.safeParse({ [field]: "80.5" });
+
+      expect(result.success).toBe(false);
+      expect(result.error?.issues).toEqual([
+        expect.objectContaining({ path: [field], expected: "int" }),
+      ]);
+      expect(userDataSchema.parse({ [field]: "80" })[field]).toBe(80);
+    },
+  );
 
   it("rejects userId that is too long", () => {
     const longUserId = "a".repeat(129);
@@ -589,6 +602,72 @@ describe("getUserFolderRootDir option (Task 18)", () => {
   });
 });
 
+describe("Cache-Control options", () => {
+  const issuesOf = (options: Record<string, unknown>): unknown[] =>
+    (
+      optionsSchema.safeParse({ baseDir: "/images", ...options }).error
+        ?.issues ?? []
+    ).map(({ path, message }) => [path.join("."), message]);
+
+  it("are both optional and have no default", () => {
+    const result = optionsSchema.parse({ baseDir: "/images" });
+    expect(result.cacheControl).toBeUndefined();
+    expect(result.privateCacheControl).toBeUndefined();
+  });
+
+  describe.each(["cacheControl", "privateCacheControl"] as const)(
+    "%s",
+    (option) => {
+      it.each([
+        "private, no-cache",
+        'max-age=60,\tprivate="x"',
+        " no-store ",
+        "ext=caf\u00e9",
+      ])("is kept as it is written: %j", (value) => {
+        const result = optionsSchema.parse({
+          baseDir: "/images",
+          [option]: value,
+        });
+        expect(result[option]).toBe(value);
+      });
+
+      // Node.js throws for these when the header is set, and then every image
+      // would be replaced by the placeholder.
+      it.each(["private\n", "private\r\nX-Other: 1", "\u4e2d", "a\u0000"])(
+        "is refused when it cannot be sent as a header: %j",
+        (value) => {
+          expect(issuesOf({ [option]: value })).toEqual([
+            [option, "not a valid HTTP header value"],
+          ]);
+        },
+      );
+
+      it("is refused when it is not a string", () => {
+        expect(issuesOf({ [option]: 60 })).toEqual([
+          [option, expect.stringContaining("expected string")],
+        ]);
+      });
+    },
+  );
+
+  // Without a directive, a shared cache may decide to store a private image.
+  it.each(["", " ", "\t"])(
+    "privateCacheControl cannot be blank: %j",
+    (value) => {
+      expect(issuesOf({ privateCacheControl: value })).toEqual([
+        ["privateCacheControl", "privateCacheControl cannot be empty"],
+      ]);
+    },
+  );
+
+  it("cacheControl can be empty", () => {
+    expect(
+      optionsSchema.parse({ baseDir: "/images", cacheControl: "" })
+        .cacheControl,
+    ).toBe("");
+  });
+});
+
 describe("src array rejection (Task 25)", () => {
   it("rejects src arriving as an array with a clear message", () => {
     expect(() => userDataSchema.parse({ src: ["a", "b"] })).toThrow(
@@ -681,8 +760,9 @@ describe("apiRegex performance (Task 14)", () => {
   it("accepts a user-supplied apiRegex without invoking it during parse", () => {
     // The schema only stores apiRegex; it does NOT execute it. A user can
     // supply a regex that would be catastrophic if run against the wrong
-    // input, but `optionsSchema.parse` must finish in microseconds because
-    // it only validates the instanceof check.
+    // input, but `optionsSchema.parse` only validates the instanceof check.
+    // `test`, `match`, `search` and `replace` all call `exec`, so the spy sees
+    // them too.
     //
     // CodeQL flags the pathological literal below with `js/redos`. The
     // matching alerts are dismissed in the repo settings with reason
@@ -690,34 +770,31 @@ describe("apiRegex performance (Task 14)", () => {
     // dressing it up via `new RegExp("…")` does not fool the dataflow
     // analysis (it still tracks the string into the constructor).
     const pathological = /^(a+)+\/$/;
-    const start = Date.now();
+    const exec = vi.spyOn(pathological, "exec");
     const result = optionsSchema.parse({
       baseDir: "/images",
       apiRegex: pathological,
     });
-    const elapsed = Date.now() - start;
-    // 50ms is a generous safety margin — real parses finish in well under 1ms.
-    expect(elapsed).toBeLessThan(50);
+    expect(exec).not.toHaveBeenCalled();
     expect(result.apiRegex).toBe(pathological);
   });
 
   it("never executes the user-supplied apiRegex against a giant input during parse", () => {
-    // If a future refactor ever runs the regex during schema parsing, this
-    // test will time out (vitest default test timeout is 5s) because the
-    // pathological regex against 50k chars would exhibit catastrophic
-    // backtracking. Construct the regex but DO NOT execute it manually
-    // anywhere in this assertion — we are checking the schema layer, not
-    // the runtime usage path. The literal is intentional (see comment on
-    // the test above for why a `new RegExp("…")` wrapper does not help).
+    // `baseDir` and `apiPrefix` are the giant input, as a refactor might run the
+    // regex against one of them. The spy answers in place of the regex, which
+    // would never finish on 50k chars. The literal is intentional (see comment
+    // on the test above for why a `new RegExp("…")` wrapper does not help).
     const evilRegex = /^(a+)+b$/;
     const giantPath = "a".repeat(50_000);
-    // The presence of `giantPath` in the closure ensures the test object
-    // references it but never feeds it to the regex.
-    expect(giantPath.length).toBe(50_000);
-    const start = Date.now();
-    optionsSchema.parse({ baseDir: "/images", apiRegex: evilRegex });
-    const elapsed = Date.now() - start;
-    expect(elapsed).toBeLessThan(50);
+    const exec = vi.spyOn(evilRegex, "exec").mockReturnValue(null);
+    const result = optionsSchema.parse({
+      baseDir: giantPath,
+      apiPrefix: giantPath,
+      apiRegex: evilRegex,
+    });
+    expect(exec).not.toHaveBeenCalled();
+    expect(result.baseDir).toBe(giantPath);
+    expect(result.apiPrefix).toBe(giantPath);
   });
 });
 
@@ -765,18 +842,16 @@ describe("websiteURL ReDoS hardening (Task 6)", () => {
     ).toThrow();
   });
 
-  it("rejects pathological ReDoS input within a tight time budget", () => {
+  it("rejects an input on which the old pattern backtracked without end", () => {
     // The old regex `/^(?![-.])([\w]+[-.]?)*[\w]+$/` exhibited catastrophic
     // backtracking on `"a".repeat(N) + "!"` — at N=31 it hung for >5s on a
     // typical laptop. The replacement regex is anchored with no nested
-    // quantifiers so the same input must reject in linear time.
+    // quantifiers, so it rejects the same input in linear time. With the old
+    // pattern this test never ends, so no time limit is asserted.
     const pathological = "a".repeat(50) + "!";
-    const start = Date.now();
     expect(() =>
       optionsSchema.parse({ baseDir: "/images", websiteURL: pathological }),
     ).toThrow();
-    const elapsed = Date.now() - start;
-    expect(elapsed).toBeLessThan(50);
   });
 
   it("rejects labels longer than 63 characters", () => {

@@ -77,7 +77,7 @@ be shortened — please flag this in the initial report.
   (`isValidPath`, `isPublicHost`, `isPrivateIp`, `looksLikeSvg`,
   `buildDeterministicEtag`, `buildSourceIdentifier`, `buildFilename`,
   `isInsideRoot`, `resolveRootDir`, `stripApiPrefix`, `resolveInternalLocalPath`,
-  `resolvePinnedAddress`, `buildPinnedAgents`).
+  `resolvePinnedAddress`, `resolvePinnedAddresses`, `buildPinnedAgents`).
 - The Zod schemas (`optionsSchema`, `userDataSchema`) that gate user input.
 
 Common vulnerability classes that are explicitly in scope:
@@ -88,7 +88,9 @@ Common vulnerability classes that are explicitly in scope:
 - Decompression bombs or other resource-exhaustion attacks against the Sharp
   pipeline.
 - Header injection via `Content-Disposition`, `Cache-Control`, or `ETag`.
-- ReDoS in user-controlled regexes (`apiRegex`).
+- ReDoS: request input that makes one of the package's own regexes, the default
+  `apiRegex` included, backtrack catastrophically. A custom `apiRegex` is
+  configuration, so it is out of scope.
 - Schema bypasses that allow unknown options or malformed input to reach the
   pipeline.
 
@@ -123,6 +125,7 @@ The README documents the security model in detail:
 - SVG input rejection (magic-byte sniffer + Sharp `meta.format`)
 - API prefix and ReDoS safety (`apiPrefix` vs `apiRegex`)
 - `getUserFolderRootDir` containment for private folder access
+- Caching of private images (`privateCacheControl`)
 
 Reading these sections before deploying is the fastest way to avoid
 configuration-driven exposure.

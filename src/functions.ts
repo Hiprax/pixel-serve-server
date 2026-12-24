@@ -5,13 +5,14 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import axios, { AxiosError, AxiosResponse } from "axios";
-import { FALLBACKIMAGES, mimeTypes } from "./variables";
+import { runHook } from "./hooks";
+import { FALLBACKIMAGES, MAX_TIMER_MS, mimeTypes } from "./variables";
 import type { ImageType, PixelServeOnError } from "./types";
 
 /**
- * Internal helper that fires the user-supplied `onError` hook without ever
- * propagating a hook error back into the request pipeline. Mirrors the
- * dispatcher in `pixel.ts`; duplicated to avoid a circular import.
+ * Fires the user-supplied `onError` hook with the context known in this
+ * module. `runHook` contains a throwing or rejecting hook, as it does for
+ * `reportError` in `pixel.ts`.
  */
 const safeOnError = (
   hook: PixelServeOnError | undefined,
@@ -20,11 +21,7 @@ const safeOnError = (
   src?: string,
 ): void => {
   if (!hook) return;
-  try {
-    hook(err, { phase, src });
-  } catch {
-    // intentionally suppressed
-  }
+  runHook(() => hook(err, { phase, src }));
 };
 
 /**
@@ -64,13 +61,11 @@ const MAX_SPECIFIED_PATH_LEN = 4096;
  *     `pixel.ts` also strips `\x7F`; keeping the two consistent here matters).
  *
  * TOCTOU caveat: this function calls `fs.realpath` to validate containment,
- * but `pixel.ts` later re-resolves the path and calls `fs.readFile`
- * independently. Between those two calls the filesystem could change (for
- * example, a symlink target could be swapped). For an image-serving pipeline
- * the resulting worst case is a fallback image being returned; for higher
- * security workloads, callers should mount images on a read-only filesystem
- * or run the process with `fs.open` + atime-checked file handles. This is
- * accepted risk for the default deployment model.
+ * but `readLocalImage` resolves the path again and reads the file afterwards.
+ * Between those two calls the filesystem could change: whoever can write to the
+ * folder could swap in a symlink, and an image outside the folder would then be
+ * served. This is accepted risk for the default deployment model: let nobody
+ * who is not trusted create symlinks in the folder.
  *
  * @param {string} basePath - The base directory to resolve paths.
  * @param {string} specifiedPath - The path to check.
@@ -137,13 +132,13 @@ type Hextets = [number, number, number, number, number, number, number, number];
  * compression at any position and the optional trailing IPv4 dotted-quad
  * tail (RFC 4291 §2.2 item 3, e.g. `"64:ff9b::192.0.2.1"`).
  *
- * Used so NAT64 prefix detection below is a numeric comparison rather than
- * a `startsWith("64:ff9b::")` string match, which would miss a fully
+ * Used so every IPv6 check below is a numeric comparison rather than a string
+ * match such as `startsWith("64:ff9b::")`, which would miss a fully
  * expanded or partially compressed equivalent representing the exact same
  * address — a real bypass vector for an attacker-supplied IP literal that
- * never goes through DNS. Returns `null` if the (already-validated) string
- * does not decompose into exactly 8 hextets, which should not happen in
- * practice given the `isIP` precondition.
+ * never goes through DNS. Returns `null` if the string does not decompose into
+ * exactly 8 clean hextets, as with a zone id (`fe80::1%eth0`), which `isIP`
+ * accepts.
  */
 const expandIPv6Hextets = (ip: string): Hextets | null => {
   let body = ip;
@@ -198,6 +193,11 @@ const expandIPv6Hextets = (ip: string): Hextets | null => {
  * Determines if an IP address (v4 or v6) is private, loopback, link-local,
  * unique-local, multicast, broadcast, or otherwise unsafe to issue requests to.
  *
+ * An IPv6 address passes only when it is global unicast (`2000::/3`) and not in
+ * `2001::/23`, `2001:db8::/32` or `3fff::/20` (IETF protocols, documentation).
+ * Four forms are judged by the IPv4 address they embed instead:
+ * IPv4-compatible, IPv4-mapped, NAT64 `64:ff9b::/96` and 6to4.
+ *
  * @param {string} ip - The IP address to check.
  * @returns {boolean} True if the IP is considered private/internal.
  */
@@ -224,7 +224,7 @@ export const isPrivateIp = (ip: string): boolean => {
     // 192.168.0.0/16
     if (a === 192 && b === 168) return true;
     // 192.0.0.0/24 (IETF Protocol Assignments) and 192.0.2.0/24 (TEST-NET-1)
-    if (a === 192 && b === 0) return true;
+    if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
     // 192.88.99.0/24 RFC 3068 6to4 anycast relay (deprecated)
     if (a === 192 && b === 88 && parts[2] === 99) return true;
     // 198.18.0.0/15 (benchmarking)
@@ -241,19 +241,17 @@ export const isPrivateIp = (ip: string): boolean => {
   }
 
   // IPv6 — classify from the fully-expanded numeric hextets rather than from
-  // textual prefixes. Textual matching was unsound in BOTH directions: in the
-  // "allow" direction the loopback ::1 written uncompressed ("0:0:0:0:0:0:0:1"),
-  // the unspecified :: written uncompressed, and an uncompressed IPv4-mapped
-  // address ("0:0:0:0:0:ffff:7f00:1") all slipped past the exact-string /
-  // `startsWith` checks and were wrongly treated as public — an SSRF bypass in
-  // the exported `isPrivateIp` guard and in the DNS-validation path, since a
-  // resolver or a caller can legitimately hand us an uncompressed literal; in
-  // the "block" direction "fe8:…" (numeric 0x0fe8 — unrelated reserved space,
-  // not link-local) matched the old fe80::/10 regex. Expanding to the 8 numeric
-  // hextets first (via `expandIPv6Hextets`, which also folds a trailing
-  // dotted-quad IPv4 tail) makes every textual representation of the same
-  // address classify identically. `isIP(ip) === 6` guarantees a parse; fail
-  // closed (treat as unsafe) on the defensive `null` branch.
+  // textual prefixes. With textual matching, the loopback ::1 written
+  // uncompressed ("0:0:0:0:0:0:0:1"), the unspecified :: written uncompressed,
+  // and an uncompressed IPv4-mapped address ("0:0:0:0:0:ffff:7f00:1") all
+  // slipped past the exact-string / `startsWith` checks and were wrongly
+  // treated as public — an SSRF bypass in the exported `isPrivateIp` guard and
+  // in the DNS-validation path, since a resolver or a caller can legitimately
+  // hand us an uncompressed literal. Expanding to the 8 numeric hextets first
+  // (via `expandIPv6Hextets`, which also folds a trailing dotted-quad IPv4
+  // tail) makes every textual representation of the same address classify
+  // identically. A literal it cannot parse, such as one with a zone id, fails
+  // closed (treated as unsafe).
   const hextets = expandIPv6Hextets(ip.toLowerCase());
   if (!hextets) return true;
   const [h0, h1, h2, h3, h4, h5, h6, h7] = hextets;
@@ -262,10 +260,10 @@ export const isPrivateIp = (ip: string): boolean => {
   const highBitsZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0;
 
   // ::/96 low block — the unspecified address (::), loopback (::1), and the
-  // deprecated IPv4-compatible ::a.b.c.d form (RFC 4291 §2.5.5.1, "MUST NOT be
-  // assigned to any node"). Classify by the embedded low-32-bit IPv4: :: maps
-  // to 0.0.0.0 and ::1 to 0.0.0.1 (both in the blocked 0.0.0.0/8 range), and an
-  // embedded private/loopback/link-local v4 (e.g. ::127.0.0.1, ::10.0.0.1,
+  // deprecated IPv4-compatible ::a.b.c.d form (RFC 4291 §2.5.5.1). Classify by
+  // the embedded low-32-bit IPv4: :: maps to 0.0.0.0 and ::1 to 0.0.0.1 (both
+  // in the blocked 0.0.0.0/8 range), and an embedded
+  // private/loopback/link-local v4 (e.g. ::127.0.0.1, ::10.0.0.1,
   // ::169.254.169.254) is blocked, while an embedded — deprecated, non-routable
   // — public v4 passes through, mirroring the ::ffff: and NAT64 /96 branches.
   if (highBitsZero && h5 === 0) return isPrivateIp(embeddedV4(h6, h7));
@@ -291,35 +289,43 @@ export const isPrivateIp = (ip: string): boolean => {
       // non-contiguously around a reserved zero octet at different bit
       // offsets than the /96 form (RFC 6052 §2.2), so a hand-rolled
       // extraction here would be new, untested, security-critical
-      // bit-splicing logic. Two independent judge reviews converged on
-      // blocking the whole range rather than risk a subtly wrong decode
-      // silently opening an SSRF bypass.
+      // bit-splicing logic. The whole range is blocked rather than risk a
+      // subtly wrong decode silently opening an SSRF bypass.
       return true;
     }
   }
   // 6to4 2002::/16 (RFC 3056) — embeds a 32-bit IPv4 address in h1:h2
-  // (`2002:<hi>:<lo>::/48`). Unlike the NAT64 well-known prefix above, 6to4
+  // (`2002:<hi>:<lo>::/48`). Unlike the NAT64 local-use prefix above, 6to4
   // legitimately tunnels arbitrary *public* IPv4 traffic, so — mirroring the
   // NAT64 /96 handling — unwrap the embedded address and recurse rather than
   // blocking the whole range outright: a 6to4-wrapped private/loopback v4
   // (e.g. 2002:a00:1:: embedding 10.0.0.1) is blocked, while a 6to4-wrapped
   // public v4 (e.g. 2002:808:808:: embedding 8.8.8.8) still passes.
   if (h0 === 0x2002) return isPrivateIp(embeddedV4(h1, h2));
-  // link-local fe80::/10 (0xfe80–0xfebf)
-  if (h0 >= 0xfe80 && h0 <= 0xfebf) return true;
-  // deprecated site-local fec0::/10 (0xfec0–0xfeff, RFC 3879)
-  if (h0 >= 0xfec0 && h0 <= 0xfeff) return true;
-  // unique-local fc00::/7 (0xfc00–0xfdff)
-  if (h0 >= 0xfc00 && h0 <= 0xfdff) return true;
-  // multicast ff00::/8 (0xff00–0xffff)
-  if (h0 >= 0xff00 && h0 <= 0xffff) return true;
+  // Only 2000::/3 is assigned as global unicast. Whatever the branches above did
+  // not settle is denied outside it: link-local, unique-local, site-local,
+  // multicast, the IPv4-translated ::ffff:0:a.b.c.d, and all unassigned space.
+  // https://www.iana.org/assignments/ipv6-address-space
+  if (h0 < 0x2000 || h0 > 0x3fff) return true;
+  // Special-purpose blocks inside 2000::/3 that hold no ordinary hosts:
+  // https://www.iana.org/assignments/iana-ipv6-special-registry
+  // 2001::/23 (IETF protocol assignments, Teredo included)
+  if (h0 === 0x2001 && h1 < 0x200) return true;
+  // 2001:db8::/32 (documentation)
+  if (h0 === 0x2001 && h1 === 0xdb8) return true;
+  // 3fff::/20 (documentation)
+  if (h0 === 0x3fff && h1 < 0x1000) return true;
   return false;
 };
 
 /**
- * Resolves a hostname via DNS and verifies every returned address is a public
- * (non-private/loopback/link-local) IP. If the hostname is already an IP
- * literal, validates that directly without a DNS lookup.
+ * Resolves a hostname via DNS and verifies every returned address is public, as
+ * judged by `isPrivateIp`. If the hostname is already an IP literal, validates
+ * that directly without a DNS lookup.
+ *
+ * Only a check: a request that is sent afterwards resolves the name again and can
+ * get another address. Use `resolvePinnedAddresses` and `buildPinnedAgents` for a
+ * request.
  *
  * @param {string} hostname - The hostname to validate.
  * @returns {Promise<boolean>} True if the hostname only resolves to public IPs.
@@ -356,9 +362,9 @@ type PinnedAddress = { address: string; family: 4 | 6 };
  * and no DNS lookup is performed.
  *
  * Returns `null` when the host is empty, resolves to no addresses, resolves
- * to (or is) a private/loopback/link-local IP (conservatively: if ANY
- * resolved address is private the whole host is rejected), or DNS resolution
- * fails. Callers fall back to the regular failure path on `null`.
+ * to (or is) an address `isPrivateIp` rejects (conservatively: if it rejects
+ * ANY resolved address the whole host is rejected), or DNS resolution fails.
+ * Callers fall back to the regular failure path on `null`.
  */
 export const resolvePinnedAddresses = async (
   hostname: string,
@@ -455,6 +461,12 @@ const buildPinnedLookup =
  * address the pinned `lookup` returns, and every one of those was validated
  * public by `resolvePinnedAddresses`.
  *
+ * Node calls `lookup` for names only. A URL that contains an IP address, the
+ * target of a redirect included, connects to it unchecked, so check the hostname
+ * of every hop with `resolvePinnedAddresses` and let the client follow no
+ * redirect by itself. A proxy is not pinned either. The built-in `fetch` ignores
+ * these agents.
+ *
  * Accepts either the legacy `(address, family)` pair (backward-compatible with
  * external callers) or a pre-validated `PinnedAddress[]` list.
  */
@@ -516,10 +528,37 @@ const isHostAllowed = (
   );
 
 /**
- * Issues a single (non-redirecting) GET request and returns the axios response
- * or null on transport error / non-2xx (when redirects are present). The
+ * Starts `work` and settles as it does, or rejects with the reason of `signal`
+ * as soon as that aborts. The work itself cannot be cancelled; whatever it still
+ * delivers is ignored. An aborted signal rejects before the work is started.
+ */
+export const raceWithSignal = async <T>(
+  work: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> => {
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = (): void => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+};
+
+/** What `onError` gets when a request ends without an answer, whatever the cause. */
+const noResponseError = (cause: unknown): Error =>
+  new Error("network request returned no response", { cause });
+
+/**
+ * Issues a single (non-redirecting) GET request and returns the response, a
+ * redirect or an HTTP error included, or the cause when there is none: the
+ * reason of `signal` once that has aborted, else the error of axios. The
  * caller supplies a pinned pair of `httpAgent`/`httpsAgent` so the TCP
- * connection targets the IP that was validated by `resolvePinnedAddress`
+ * connection targets the IP that was validated by `resolvePinnedAddresses`
  * rather than whatever the kernel resolver returns at connect time.
  */
 const requestNoRedirect = async (
@@ -527,10 +566,12 @@ const requestNoRedirect = async (
   timeoutMs: number,
   maxBytes: number,
   agents: { httpAgent: http.Agent; httpsAgent: https.Agent },
-): Promise<AxiosResponse | null> => {
+  signal: AbortSignal,
+): Promise<{ response: AxiosResponse } | { cause: unknown }> => {
   try {
-    return await axios.get(src, {
+    const response = await axios.get(src, {
       responseType: "arraybuffer",
+      signal,
       timeout: timeoutMs,
       maxContentLength: maxBytes,
       maxBodyLength: maxBytes,
@@ -552,11 +593,15 @@ const requestNoRedirect = async (
       validateStatus: (status) =>
         (status >= 200 && status < 300) || (status >= 300 && status < 400),
     });
+    return { response };
   } catch (err) {
-    // axios throws on 3xx because of maxRedirects: 0; pull response if present
-    const aerr = err as AxiosError;
-    if (aerr?.response) return aerr.response;
-    return null;
+    // An HTTP error rejects but is an answer. A 2xx that rejects is not: its
+    // body was cut short or cannot be decompressed, and there is no `data`.
+    const response = (err as AxiosError | undefined)?.response;
+    if (response && !(response.status >= 200 && response.status < 300)) {
+      return { response };
+    }
+    return { cause: signal.aborted ? signal.reason : err };
   }
 };
 
@@ -595,19 +640,27 @@ const fetchFromNetwork = async (
     onFallback?: () => void;
   },
 ): Promise<Buffer> => {
+  // Returned without `await`, so that a placeholder that cannot be read rejects
+  // to the caller instead of reaching the `catch` below as a second failure.
   const fallback = async (): Promise<Buffer> => {
     onFallback?.();
     return FALLBACKIMAGES[type]();
   };
+  // One deadline for the whole fetch: DNS, every hop and the body. The `timeout`
+  // of axios cannot do that. It starts again with each hop and with each chunk
+  // that arrives, so a slow download never reaches it.
+  const deadlineMs = Math.min(timeoutMs, MAX_TIMER_MS);
+  const signal = AbortSignal.timeout(deadlineMs);
+  let currentUrl = src;
   try {
-    let currentUrl = src;
     for (let hop = 0; hop <= maxRedirects; hop++) {
+      signal.throwIfAborted();
       let parsed: URL;
       try {
         parsed = new URL(currentUrl);
       } catch (err) {
         safeOnError(onError, err, "fetch", currentUrl);
-        return await fallback();
+        return fallback();
       }
       if (!["http:", "https:"].includes(parsed.protocol)) {
         safeOnError(
@@ -616,7 +669,7 @@ const fetchFromNetwork = async (
           "fetch",
           currentUrl,
         );
-        return await fallback();
+        return fallback();
       }
       if (!isHostAllowed(parsed.hostname, parsed.host, allowedNetworkList)) {
         safeOnError(
@@ -625,7 +678,7 @@ const fetchFromNetwork = async (
           "fetch",
           currentUrl,
         );
-        return await fallback();
+        return fallback();
       }
       // Resolve once and pin the validated addresses into the http(s) agent's
       // `lookup` function so axios connects only to IPs we validated, NOT
@@ -635,7 +688,10 @@ const fetchFromNetwork = async (
       // validation, so a separate `isPublicHost` call is redundant here.
       // Pinning ALL validated addresses lets Happy-Eyeballs fail over across
       // families instead of hanging on an unreachable first address.
-      const pinned = await resolvePinnedAddresses(parsed.hostname);
+      const pinned = await raceWithSignal(
+        () => resolvePinnedAddresses(parsed.hostname),
+        signal,
+      );
       if (!pinned) {
         safeOnError(
           onError,
@@ -645,25 +701,27 @@ const fetchFromNetwork = async (
           "fetch",
           currentUrl,
         );
-        return await fallback();
+        return fallback();
       }
 
       const agents = buildPinnedAgents(pinned);
-      const response = await requestNoRedirect(
+      const result = await requestNoRedirect(
         currentUrl,
-        timeoutMs,
+        deadlineMs,
         maxBytes,
         agents,
+        signal,
       );
-      if (!response) {
+      if ("cause" in result) {
         safeOnError(
           onError,
-          new Error("network request returned no response"),
+          noResponseError(result.cause),
           "fetch",
           currentUrl,
         );
-        return await fallback();
+        return fallback();
       }
+      const { response } = result;
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers?.["location"] as string | undefined;
@@ -674,14 +732,14 @@ const fetchFromNetwork = async (
             "fetch",
             currentUrl,
           );
-          return await fallback();
+          return fallback();
         }
         // resolve relative redirects against current URL
         try {
           currentUrl = new URL(location, currentUrl).toString();
         } catch (err) {
           safeOnError(onError, err, "fetch", location);
-          return await fallback();
+          return fallback();
         }
         continue;
       }
@@ -693,7 +751,7 @@ const fetchFromNetwork = async (
           "fetch",
           currentUrl,
         );
-        return await fallback();
+        return fallback();
       }
 
       const contentType = (
@@ -715,7 +773,7 @@ const fetchFromNetwork = async (
         "fetch",
         currentUrl,
       );
-      return await fallback();
+      return fallback();
     }
     // exhausted redirect budget
     safeOnError(
@@ -724,17 +782,35 @@ const fetchFromNetwork = async (
       "fetch",
       src,
     );
-    return await fallback();
+    return fallback();
   } catch (err) {
-    safeOnError(onError, err, "fetch", src);
-    return await fallback();
+    safeOnError(
+      onError,
+      signal.aborted ? noResponseError(signal.reason) : err,
+      "fetch",
+      currentUrl,
+    );
+    return fallback();
   }
 };
 
 /**
+ * Removes every leading `/`, so a local `src` such as `/uploads/photo.jpg`
+ * names a file under the base directory instead of an absolute path.
+ *
+ * Whoever strips a path must pass the SAME stripped value to `isValidPath` and
+ * to `path.resolve`. `path.resolve(baseDir, "/etc/x")` is `/etc/x`, so
+ * validating the stripped value and resolving the original would read the
+ * host's `/etc/x` as soon as `baseDir` holds an `etc/x` of its own.
+ */
+export const stripLeadingSlashes = (localPath: string): string =>
+  localPath.replace(/^\/+/, "");
+
+/**
  * Reads an image from the local file system.
  *
- * @param {string} filePath - Path to the image file.
+ * @param {string} filePath - Path to the image file, relative to `baseDir`. A
+ *   leading `/` is ignored. Errors are reported under this value, unchanged.
  * @param {string} baseDir - Base directory to resolve paths.
  * @param {ImageType} [type="normal"] - Type of fallback image if the path is invalid.
  * @param {number} [maxBytes] - Optional max file size; larger files fall back.
@@ -759,7 +835,8 @@ export const readLocalImage = async (
     onFallback?.();
     return FALLBACKIMAGES[type]();
   };
-  const isValid = await isValidPath(baseDir, filePath);
+  const relativePath = stripLeadingSlashes(filePath);
+  const isValid = await isValidPath(baseDir, relativePath);
   if (!isValid) {
     safeOnError(
       onError,
@@ -770,7 +847,7 @@ export const readLocalImage = async (
     return await fallback();
   }
   try {
-    const resolvedFile = path.resolve(baseDir, filePath);
+    const resolvedFile = path.resolve(baseDir, relativePath);
     if (maxBytes) {
       const stats = await fs.stat(resolvedFile);
       if (stats.size > maxBytes) {
@@ -782,7 +859,9 @@ export const readLocalImage = async (
           "fs",
           filePath,
         );
-        return await fallback();
+        // Not awaited, so that a placeholder that cannot be read is not reported
+        // below as a second failure of this file.
+        return fallback();
       }
     }
     return await fs.readFile(resolvedFile);
@@ -810,6 +889,9 @@ export const stripApiPrefix = (
       ? pathname.slice(apiPrefix.length)
       : pathname;
   }
+  // A sticky regex resumes where its last match ended, so without this it would
+  // strip the prefix from every other call only.
+  if (apiRegex.sticky) apiRegex.lastIndex = 0;
   return pathname.replace(apiRegex, "");
 };
 
@@ -850,19 +932,18 @@ const normalizeWebsiteHost = (
 };
 
 /**
- * Resolves an `http(s)` URL `src` to an API-prefix-stripped local pathname
- * when its host matches the configured `websiteURL` (the "internal host"
+ * Resolves a URL `src` to an API-prefix-stripped local pathname when its
+ * hostname matches the configured `websiteURL` (the "internal host"
  * case — the app's own image endpoint referencing itself by absolute URL).
  * Returns `null` when `src` does not parse as a URL, `websiteURL` is not
- * configured (`normalizeWebsiteHost` returns `null`), or the URL's host
- * matches neither the bare nor `www.`-prefixed configured hostname/host.
+ * configured (`normalizeWebsiteHost` returns `null`), or the URL's hostname is
+ * neither the configured one nor that prefixed with `www.`. Scheme and port are
+ * not checked.
  *
  * Single source of truth for "is this src actually a local file reachable
- * through our own internal host" — shared by `fetchImage` (decides whether
- * to read locally or fetch over the network) and `buildSourceIdentifier`
- * (`pixel.ts`; keys the deterministic ETag on the underlying file's
- * `mtime:size` rather than the immutable URL string) so the two internal-
- * host detection rules cannot drift apart.
+ * through our own internal host". The returned pathname is still
+ * percent-encoded and can start with `/`. The pipeline decodes it once, then
+ * validates it, before it reads the file.
  */
 export const resolveInternalLocalPath = (
   src: string,
@@ -885,6 +966,47 @@ export const resolveInternalLocalPath = (
       [configuredHost.host, `www.${configuredHost.host}`].includes(url.host));
   if (!isInternal) return null;
   return stripApiPrefix(url.pathname, apiRegex, apiPrefix);
+};
+
+/**
+ * Percent-decodes `value` once. A value that cannot be decoded, such as
+ * `100%.jpg`, is returned as it is.
+ */
+export const decodeOrKeep = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
+
+/**
+ * Turns an internal URL `src` into the local path it names: the pathname from
+ * `resolveInternalLocalPath`, percent-decoded exactly once. Returns `null` for
+ * every other `src`.
+ *
+ * Shared by `fetchImage` (decides whether to read locally or fetch over the
+ * network) and `buildSourceIdentifier` (`pixel.ts`; keys the deterministic
+ * ETag on the file's `mtime:size`), so the ETag always describes the file that
+ * is served.
+ *
+ * The result is untrusted: decoding can produce `../`, a null byte or a leading
+ * `/`. Both callers hand it to code that applies `stripLeadingSlashes` and
+ * `isValidPath` before touching the filesystem.
+ */
+export const internalUrlToLocalPath = (
+  src: string,
+  websiteURL: string | undefined,
+  apiRegex: RegExp,
+  apiPrefix: string | undefined,
+): string | null => {
+  const pathname = resolveInternalLocalPath(
+    src,
+    websiteURL,
+    apiRegex,
+    apiPrefix,
+  );
+  return pathname === null ? null : decodeOrKeep(pathname);
 };
 
 /**
@@ -931,7 +1053,7 @@ export const fetchImage = (
   },
 ): Promise<Buffer> => {
   try {
-    const internalLocalPath = resolveInternalLocalPath(
+    const internalLocalPath = internalUrlToLocalPath(
       src,
       websiteURL,
       apiRegex,
@@ -984,6 +1106,7 @@ export const fetchImage = (
     });
   } catch (err) {
     safeOnError(onError, err, "fetch", src);
-    return readLocalImage(src, baseDir, type, maxBytes, onError, onFallback);
+    // No `onError`: that there is no such local file either is the same failure.
+    return readLocalImage(src, baseDir, type, maxBytes, undefined, onFallback);
   }
 };

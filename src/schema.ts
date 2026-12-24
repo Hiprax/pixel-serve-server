@@ -1,3 +1,4 @@
+import { validateHeaderValue } from "node:http";
 import { z } from "zod";
 import type {
   ImageFormat,
@@ -80,12 +81,12 @@ export const userDataSchema = z
           .max(4000, "height too large")
           .optional(),
       ),
-    // No `.default(80)` here (Phase 5): a hard-coded schema default always
-    // won, so `renderUserData`'s `parsed.quality ?? bounds.defaultQuality`
-    // fallback could never fire and the documented `defaultQuality` option
-    // was dead code. Leaving `quality` genuinely optional lets that fallback
-    // govern; `optionsSchema.defaultQuality`'s own `.default(80)` keeps the
-    // effective middleware default unchanged.
+    // No `.default(80)` here: a hard-coded schema default always won, so
+    // `renderUserData`'s `parsed.quality ?? bounds.defaultQuality` fallback
+    // could never fire and the documented `defaultQuality` option was dead
+    // code. Leaving `quality` genuinely optional lets that fallback govern;
+    // `optionsSchema.defaultQuality`'s own `.default(80)` keeps the effective
+    // middleware default unchanged.
     quality: z
       .union([z.number(), z.string()])
       .optional()
@@ -112,6 +113,18 @@ export const userDataSchema = z
       ),
   })
   .strict();
+
+// `res.setHeader` throws for a value Node.js cannot send. That would replace
+// every image with the placeholder and never reach `onError`, so it is refused
+// at `registerServe()` by the same check.
+const headerValueSchema = z.string().refine((value) => {
+  try {
+    validateHeaderValue("Cache-Control", value);
+    return true;
+  } catch {
+    return false;
+  }
+}, "not a valid HTTP header value");
 
 export const optionsSchema = z
   .object({
@@ -202,7 +215,15 @@ export const optionsSchema = z
       // prefix is unaffected by lowercasing.
       .transform((arr) => arr.map((host) => host.toLowerCase()))
       .default([]),
-    cacheControl: z.string().optional(),
+    cacheControl: headerValueSchema.optional(),
+    // A blank value has no directive, so a shared cache could store a private
+    // image. `cacheControl` has always accepted one.
+    privateCacheControl: headerValueSchema
+      .refine(
+        (value) => value.trim() !== "",
+        "privateCacheControl cannot be empty",
+      )
+      .optional(),
     etag: z.boolean().default(true),
     minWidth: z.number().int().positive().default(50),
     maxWidth: z.number().int().positive().default(4000),

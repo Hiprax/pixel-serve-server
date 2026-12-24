@@ -24,6 +24,12 @@ export const FALLBACKIMAGES: Record<
   avatar: async (): Promise<Buffer> => readFile(NOT_FOUND_AVATAR),
 };
 
+/**
+ * The longest delay a Node.js timer can hold, about 24.8 days. A longer one is
+ * not refused: the timer fires after 1 ms.
+ */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
 export const API_REGEX: RegExp = /^\/api\/v1\//;
 
 export const allowedFormats: ImageFormat[] = [
