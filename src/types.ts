@@ -18,11 +18,14 @@ export type ImageFormat =
  *
  * - `"sharp"`     — Sharp decode / resize / encode pipeline failed.
  * - `"fetch"`     — Network fetch (axios) failed or rejected by SSRF guards.
- * - `"fs"`        — Local filesystem read or path validation failed.
+ * - `"fs"`        — Local filesystem read or path validation failed, the bundled
+ *                   placeholder could not be read, or the response was already
+ *                   flushed when the pipeline failed.
  * - `"idHandler"` — User-supplied `idHandler` threw, returned a non-string,
  *                   or exceeded the `idHandlerTimeoutMs` budget.
- * - `"getUserFolder"` — User-supplied `getUserFolder` threw or exceeded
- *                       `requestTimeoutMs`.
+ * - `"getUserFolder"` — User-supplied `getUserFolder` threw, exceeded
+ *                       `requestTimeoutMs`, or returned a path outside
+ *                       `getUserFolderRootDir`.
  * - `"schema"`    — Zod parsing of `PixelServeOptions` failed.
  * - `"validation"`— Per-request user data validation failed (e.g., bad query).
  */
@@ -38,9 +41,10 @@ export type PixelServeErrorPhase =
 
 /**
  * Context passed to the `onError` observability hook. `phase` always reflects
- * the operation that failed; `src` and `userId` are populated when they have
- * been parsed by the time the failure occurred. Additional fields may be
- * appended in the future and consumers should treat the shape as open.
+ * the operation that failed; `src` and `userId` are set where they are known. A
+ * failure to fetch or read the source has no `userId`, and a `"validation"` or
+ * `"schema"` failure has neither. Additional fields may be appended in the
+ * future and consumers should treat the shape as open.
  */
 export type PixelServeErrorContext = {
   phase: PixelServeErrorPhase;
@@ -50,10 +54,10 @@ export type PixelServeErrorContext = {
 
 /**
  * Observability hook fired at every catch site in the request pipeline. The
- * callback runs synchronously (any returned promise is ignored) and must
- * not throw — throws are swallowed so a buggy logger cannot crash a request.
- * Use this hook to emit structured logs, increment metric counters, or
- * surface unexpected failures to your APM / error tracker.
+ * callback runs synchronously. A returned promise is not awaited, and its
+ * rejection is swallowed, as is a synchronous throw, so neither can crash a
+ * request or the process. Use this hook to emit structured logs, increment
+ * metric counters, or surface unexpected failures to your APM / error tracker.
  */
 export type PixelServeOnError = (
   err: unknown,
@@ -69,12 +73,15 @@ export type PixelServeOnError = (
  * the hard-fallback path (a 200 response serving the bundled placeholder
  * verbatim after the outer pipeline catch).
  *
- * - `src` / `userId` carry the validated request inputs.
+ * - `src` is the validated request input. `userId` is the result of `idHandler`
+ *   if that is configured and does not fail, otherwise the validated request
+ *   input too.
  * - `format` is the output format actually used by the response.
- * - `outputBytes` is the size of the response body in bytes (0 for 304s).
+ * - `outputBytes` is the size of the response body in bytes (0 for 304s). For
+ *   a HEAD request it is the size of the body a GET would get.
  * - `cached` is `true` when the response was served as 304 Not Modified.
  * - `durationMs` measures end-to-end pipeline latency from the start of
- *   `serveImage` to the moment `res.send` (or `res.end`) was invoked,
+ *   `serveImage` to the moment `res.end` was invoked,
  *   captured via `process.hrtime.bigint()` for monotonic precision.
  * - `fallback` is `true` when the served bytes are a bundled placeholder
  *   image rather than a genuinely resolved-and-encoded source — this
@@ -99,16 +106,16 @@ export type PixelServeCompletionContext = {
 };
 
 /**
- * Observability hook fired after the response has been flushed on the
+ * Observability hook fired right after the response has been ended on the
  * happy path (200 + image bytes), on the 304 cached short-circuit, and on
  * the hard-fallback path (a 200 serving the bundled placeholder verbatim
  * after the outer pipeline catch) — every response that resolves to a 200
- * or a 304 fires this hook exactly once. The callback runs synchronously
- * (any returned promise is ignored) and must not throw — throws are
- * swallowed so a buggy logger cannot crash a request. Use this hook to
- * emit structured logs, ship per-request latency metrics to your APM, or
- * count cache-hit ratios; use the `fallback` field on its context to
- * distinguish a genuinely-served image from a bundled placeholder.
+ * or a 304 fires this hook exactly once. The callback runs synchronously. A
+ * returned promise is not awaited, and its rejection is swallowed, as is a
+ * synchronous throw, so neither can crash a request or the process.
+ * Use this hook to emit structured logs, ship per-request latency metrics to
+ * your APM, or count cache-hit ratios; use the `fallback` field on its context
+ * to distinguish a genuinely-served image from a bundled placeholder.
  */
 export type PixelServeOnComplete = (
   context: PixelServeCompletionContext,
@@ -189,6 +196,22 @@ export type PixelServeOptions = {
    */
   allowedNetworkList?: string[];
   cacheControl?: string;
+  /**
+   * `Cache-Control` of the images sent to private requests, that is, requests
+   * with `folder=private` when `getUserFolder` is configured. Used as it is.
+   *
+   * Defaults to `cacheControl` if that has a bare `private` directive, or
+   * `no-store` without `must-understand`, and to `private, no-cache` otherwise.
+   * With `no-cache` a browser may keep the image but asks before each use, so
+   * `getUserFolder` decides again. A `max-age` lets it show the image without
+   * asking, for example after a logout. Without `private` (or `no-store`
+   * without `must-understand`), shared caches may store the image and send it to
+   * other users.
+   *
+   * It does not apply to placeholders: those a private request gets are always
+   * sent with `private, max-age=60`.
+   */
+  privateCacheControl?: string;
   etag?: boolean;
   /**
    * Operator dimension bounds. Requested `width`/`height` are first validated
@@ -202,7 +225,18 @@ export type PixelServeOptions = {
   maxWidth?: number;
   minHeight?: number;
   maxHeight?: number;
+  /**
+   * Quality (1-100) of an image when the request sends none. Default 80.
+   * PNG does not use it: without a `quality` in the request it is lossless.
+   * GIF has no quality at all.
+   */
   defaultQuality?: number;
+  /**
+   * Time limit (ms) for fetching an external image: DNS, all redirects and the
+   * whole download together. When it passes, the placeholder is served. It also
+   * limits `getUserFolder`, and `idHandler` unless `idHandlerTimeoutMs` is set.
+   * Defaults to 5000.
+   */
   requestTimeoutMs?: number;
   /**
    * Timeout (ms) applied when awaiting an async `idHandler`. Defaults to
@@ -227,22 +261,27 @@ export type PixelServeOptions = {
    * Whether to allow SVG inputs through to Sharp/libvips. SVG decoding has
    * historically been a vector for XML-bomb / billion-laughs style attacks.
    * Defaults to `false`; SVG inputs are detected by magic bytes and rejected
-   * with the fallback image.
+   * with the fallback image. An external image sent as `image/svg+xml` is
+   * refused even with `true`, because the MIME check does not allow that type.
    */
   allowSvgInput?: boolean;
   /**
    * Optional observability hook invoked whenever the pipeline catches an
-   * error. The framework continues to serve a fallback image as before; the
-   * hook is purely for logging / metrics / APM integration.
+   * error. It does not change how the failure is handled; the hook is purely
+   * for logging / metrics / APM integration.
    *
    * The hook is invoked at every catch site (Sharp pipeline, network fetch,
-   * filesystem read, `idHandler` failure, `getUserFolder` failure, schema
-   * validation failure). It is best-effort: throws from the hook are
-   * suppressed and never escape the middleware.
+   * filesystem read, `idHandler` failure, `getUserFolder` failure, query
+   * validation failure), and when `registerServe()` rejects its options. It is
+   * best-effort and runs synchronously: a returned promise is not awaited, and
+   * a throw or a rejection is swallowed and never escapes the middleware.
+   *
+   * When the transfer of an external image fails, the `cause` of the error says
+   * why: a `TimeoutError` after `requestTimeoutMs`, otherwise the axios error.
    */
   onError?: PixelServeOnError;
   /**
-   * Optional observability hook invoked after the response has been flushed
+   * Optional observability hook invoked right after the response has been ended
    * on the happy path (200 response with image bytes), after the 304 cached
    * short-circuit, and after the hard-fallback path (a 200 serving the
    * bundled placeholder verbatim following the outer pipeline catch). Use
@@ -250,15 +289,19 @@ export type PixelServeOptions = {
    * or feed structured logs into your APM; the context's `fallback` field
    * distinguishes a genuinely-served image from a bundled placeholder.
    *
-   * The hook is best-effort: throws from the hook are suppressed and never
-   * escape the middleware. The hook runs synchronously; any returned promise
-   * is ignored.
+   * The hook is best-effort and runs synchronously: a returned promise is not
+   * awaited, and a throw or a rejection is swallowed and never escapes the
+   * middleware.
    */
   onComplete?: PixelServeOnComplete;
 };
 
 export type UserData = {
   src: string;
+  /**
+   * 1-100, `defaultQuality` when left out. For PNG, any value reduces the image
+   * to a palette of at most 256 colours; without one it is lossless.
+   */
   quality?: number | string;
   format?: ImageFormat;
   folder?: "public" | "private";

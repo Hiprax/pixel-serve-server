@@ -1,9 +1,11 @@
 import path from "node:path";
 import * as http from "node:http";
 import * as https from "node:https";
+import { getEventListeners } from "node:events";
+import type { AddressInfo } from "node:net";
 import type { LookupAddress } from "node:dns";
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import axios from "axios";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import axios, { type AxiosRequestConfig } from "axios";
 import { FALLBACKIMAGES } from "./variables";
 import {
   buildPinnedAgents,
@@ -11,6 +13,7 @@ import {
   isPrivateIp,
   isPublicHost,
   isValidPath,
+  raceWithSignal,
   readLocalImage,
   resolveInternalLocalPath,
   resolvePinnedAddress,
@@ -143,11 +146,8 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("feff::1")).toBe(true);
   });
 
-  it("does not confuse fec0::/10 with the adjacent fe80::/10 link-local range", () => {
-    // 0xFEBF is the exact top of fe80::/10 (fe80-febf) — one hextet value
-    // below fec0's start — so this pins the precise boundary rather than an
-    // arbitrary mid-range value.
-    expect(isPrivateIp("febf::1")).toBe(true); // still private (link-local)
+  it("flags the top of IPv6 link-local fe80::/10, just below fec0::/10", () => {
+    expect(isPrivateIp("febf::1")).toBe(true);
   });
 
   it("flags a NAT64 well-known-prefix address embedding a private IPv4", () => {
@@ -184,15 +184,22 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("64:ff9b:1::808:808")).toBe(true);
   });
 
-  it("does not misclassify an unrelated address merely starting with the hextet 64", () => {
-    expect(isPrivateIp("64:1234:5678::1")).toBe(false);
+  it("blocks an address that shares only its first hextet with the NAT64 prefix", () => {
+    // Not NAT64, so its low 32 bits are not read as an IPv4 address, and not
+    // global unicast, so it is blocked.
+    // https://www.iana.org/assignments/ipv6-address-space
+    expect(isPrivateIp("64:1234:5678::1")).toBe(true);
+    expect(isPrivateIp("64:1234::808:808")).toBe(true);
   });
 
-  it("does not treat an undefined 64:ff9b:X sub-range as a NAT64 prefix", () => {
+  it("blocks an undefined 64:ff9b:X sub-range instead of unwrapping it as NAT64", () => {
     // Only 64:ff9b::/96 (hextet[2..5] all zero) and 64:ff9b:1::/48
     // (hextet[2] === 1) are defined NAT64 prefixes. A third hextet value
-    // outside both must fall through to ordinary (public) handling.
-    expect(isPrivateIp("64:ff9b:2::1")).toBe(false);
+    // outside both is not global unicast, even when the low 32 bits look like
+    // a public IPv4 address.
+    // https://www.iana.org/assignments/ipv6-address-space
+    expect(isPrivateIp("64:ff9b:2::1")).toBe(true);
+    expect(isPrivateIp("64:ff9b:2::808:808")).toBe(true);
   });
 
   it("blocks the /48 local-use prefix in its trailing-:: compressed form too", () => {
@@ -230,9 +237,9 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("::ffff:8.8.8.8")).toBe(false); // mapped public passes
   });
 
-  it("classifies link-local/site-local/ULA/multicast by numeric hextet range, not text prefix", () => {
-    // Range boundaries: link-local fe80–febf, site-local fec0–feff,
-    // ULA fc00–fdff, multicast ff00–ffff.
+  it("blocks link-local, site-local, unique-local and multicast at both ends of each range", () => {
+    // link-local fe80–febf, site-local fec0–feff, unique-local fc00–fdff,
+    // multicast ff00–ffff
     expect(isPrivateIp("fe80::1")).toBe(true);
     expect(isPrivateIp("febf:ffff::1")).toBe(true);
     expect(isPrivateIp("fec0::1")).toBe(true);
@@ -243,14 +250,81 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("ffff::1")).toBe(true);
   });
 
-  it("does not over-block a short leading hextet that only textually resembles a reserved prefix", () => {
-    // "fe8:…" is the hextet 0x0fe8 (in the unrelated, reserved 0000::/8 block),
-    // NOT the fe80::/10 link-local range — likewise "fc:…" (0x00fc) and "ff:…"
-    // (0x00ff). The old regex/`startsWith` checks over-matched these on their
-    // textual prefix; numeric classification correctly leaves them unflagged.
-    expect(isPrivateIp("fe8:1:2:3:4:5:6:7")).toBe(false);
-    expect(isPrivateIp("fc:1:2:3:4:5:6:7")).toBe(false);
-    expect(isPrivateIp("ff:1:2:3:4:5:6:7")).toBe(false);
+  it("blocks a short leading hextet as unassigned space, whatever reserved prefix it resembles", () => {
+    // "fe8:…" is the hextet 0x0fe8, "fc:…" is 0x00fc and "ff:…" is 0x00ff:
+    // not link-local, unique-local or multicast, but reserved by the IETF and
+    // never assigned as global unicast.
+    // https://www.iana.org/assignments/ipv6-address-space
+    expect(isPrivateIp("fe8:1:2:3:4:5:6:7")).toBe(true);
+    expect(isPrivateIp("fc:1:2:3:4:5:6:7")).toBe(true);
+    expect(isPrivateIp("ff:1:2:3:4:5:6:7")).toBe(true);
+  });
+
+  // IANA assigns global unicast addresses from 2000::/3 only.
+  // https://www.iana.org/assignments/ipv6-address-space
+  it.each([
+    "::ffff:0:127.0.0.1", // IPv4-translated, not the IPv4-mapped form
+    "::ffff:0:8.8.8.8",
+    "3::1",
+    "100::1", // discard-only
+    "200::1",
+    "1fff:ffff::1", // just below 2000::/3
+    "4000::1", // just above it
+    "5f00::1", // segment routing
+    "fe00::1",
+  ])("blocks %s, outside global unicast 2000::/3", (address) => {
+    expect(isPrivateIp(address)).toBe(true);
+  });
+
+  // https://www.iana.org/assignments/iana-ipv6-special-registry
+  it.each([
+    "2001::1", // 2001::/23, IETF protocol assignments (Teredo and others)
+    "2001:1ff:ffff::1",
+    "2001:db8::1", // 2001:db8::/32, documentation
+    "2001:db8:ffff::1",
+    "2001:0DB8:0:0:0:0:0:1", // the same block, spelled out
+    "3fff::1", // 3fff::/20, documentation
+    "3fff:fff::1",
+  ])("blocks %s, in a special-purpose block of 2000::/3", (address) => {
+    expect(isPrivateIp(address)).toBe(true);
+  });
+
+  // Each address ends in 8.8.8.8 and differs in one hextet from a prefix whose
+  // last 32 bits are read as an IPv4 address: ::/96, ::ffff:0:0/96 or
+  // 64:ff9b::/96. Reading it that way would let it through.
+  it.each([
+    "1:0:0:0:0:0:808:808",
+    "0:1:0:0:0:0:808:808",
+    "0:0:1:0:0:0:808:808",
+    "0:0:0:1:0:0:808:808",
+    "0:0:0:0:1:0:808:808",
+    "0:0:0:0:0:1:808:808",
+    "1:0:0:0:0:ffff:808:808",
+    "0:1:0:0:0:ffff:808:808",
+    "0:0:1:0:0:ffff:808:808",
+    "0:0:0:1:0:ffff:808:808",
+    "0:0:0:0:1:ffff:808:808",
+    "65:ff9b:0:0:0:0:808:808",
+    "64:ff9c:0:0:0:0:808:808",
+    "64:ff9b:0:1:0:0:808:808",
+    "64:ff9b:0:0:1:0:808:808",
+    "64:ff9b:0:0:0:1:808:808",
+  ])("blocks %s, one hextet away from an embedded-IPv4 prefix", (address) => {
+    expect(isPrivateIp(address)).toBe(true);
+  });
+
+  it.each([
+    "2000::1",
+    "2001:200::1",
+    "2001:db7:ffff::1",
+    "2001:db9::1",
+    "2620:0:1::1",
+    "2a00:db8::1",
+    "3ffe:ffff::1",
+    "3fff:1000::1",
+    "3fff:ffff::1",
+  ])("allows %s, global unicast outside the special blocks", (address) => {
+    expect(isPrivateIp(address)).toBe(false);
   });
 
   it("still allows genuine public IPv6 addresses", () => {
@@ -313,6 +387,42 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("192.88.98.255")).toBe(false); // one address below the range
     expect(isPrivateIp("192.88.100.0")).toBe(false); // one address above the range
   });
+
+  // 192.0.0.0/24 (IETF protocol assignments) and 192.0.2.0/24 (TEST-NET-1) are
+  // the only special-purpose blocks in 192.0.0.0/16; the rest is ordinary
+  // public space, which Gravatar and the WordPress.com image CDN use.
+  // https://www.iana.org/assignments/iana-ipv4-special-registry
+  it.each([
+    "192.0.0.0",
+    "192.0.0.9", // an anycast address, blocked with the rest of its /24
+    "192.0.0.255",
+    "192.0.2.0",
+    "192.0.2.1",
+    "192.0.2.255",
+  ])("blocks %s, in a special-purpose /24 of 192.0.0.0/16", (address) => {
+    expect(isPrivateIp(address)).toBe(true);
+  });
+
+  it.each([
+    "192.0.1.0",
+    "192.0.1.1",
+    "192.0.1.255",
+    "192.0.3.0",
+    "192.0.3.1",
+    "192.0.4.1",
+    "192.0.73.2",
+    "192.0.77.2",
+    "192.0.255.255",
+    "1.0.0.1",
+    "192.1.0.1",
+    "192.1.2.1",
+    "::ffff:192.0.77.2",
+  ])(
+    "allows %s, outside the special-purpose /24s of 192.0.0.0/16",
+    (address) => {
+      expect(isPrivateIp(address)).toBe(false);
+    },
+  );
 
   it("unwraps a 6to4 2002::/16 address and recurses on the embedded private IPv4 (RFC 3056)", () => {
     expect(isPrivateIp("2002:a00:1::")).toBe(true); // embeds 10.0.0.1
@@ -1096,6 +1206,30 @@ describe("resolveInternalLocalPath", () => {
     expect(result).toBe("noimage.jpg");
   });
 
+  it.each([
+    ["http://localhost/api/v1/noimage.jpg", "localhost:3001"],
+    ["https://localhost:9999/api/v1/noimage.jpg", "localhost:3001"],
+    ["https://localhost:9999/api/v1/noimage.jpg", "http://localhost:3001"],
+    ["http://localhost:9999/api/v1/noimage.jpg", "localhost"],
+    ["http://www.localhost:9999/api/v1/noimage.jpg", "localhost:3001"],
+  ])(
+    "ignores scheme and port: %s is internal when websiteURL is %s",
+    (src, websiteURL) => {
+      expect(
+        resolveInternalLocalPath(src, websiteURL, API_REGEX, undefined),
+      ).toBe("noimage.jpg");
+      // The port alone does not make a URL internal.
+      expect(
+        resolveInternalLocalPath(
+          "http://allowed.test:3001/api/v1/noimage.jpg",
+          websiteURL,
+          API_REGEX,
+          undefined,
+        ),
+      ).toBeNull();
+    },
+  );
+
   it("uses apiPrefix instead of apiRegex when both are supplied (precedence)", () => {
     // apiRegex would strip "/api/v1/"; apiPrefix ("/custom/") does not match
     // this pathname at all, so with precedence enforced the regex must not
@@ -1107,6 +1241,16 @@ describe("resolveInternalLocalPath", () => {
       "/custom/",
     );
     expect(result).toBe("/api/v1/noimage.jpg");
+  });
+
+  it("returns the pathname still percent-encoded", () => {
+    const result = resolveInternalLocalPath(
+      "http://localhost/api/v1/my%20photo%2F1.jpg",
+      "localhost",
+      API_REGEX,
+      undefined,
+    );
+    expect(result).toBe("my%20photo%2F1.jpg");
   });
 
   it("returns null for a genuinely external host", () => {
@@ -1630,35 +1774,34 @@ describe("apiPrefix + apiRegex (Task 15)", () => {
       expect(result).toBe("/api/v1/photo.jpg");
     });
 
+    it("works with a frozen apiRegex, as a deep-frozen configuration has", () => {
+      const frozen = Object.freeze(/^\/api\/v1\//);
+      expect(stripApiPrefix("/api/v1/photo.jpg", frozen, undefined)).toBe(
+        "photo.jpg",
+      );
+    });
+
     it("apiPrefix with empty pathname returns the empty string", () => {
       expect(stripApiPrefix("", API_REGEX, "/api/v1/")).toBe("");
     });
   });
 
+  // The default regex is fixed and anchored, so it cannot backtrack
+  // catastrophically. On the slashes, a quadratic pattern needs several times
+  // the test timeout, which is checked when the regex returns, and an exponential
+  // one never returns. No tighter limit is asserted: a busy host would miss it.
   describe("default apiRegex ReDoS resistance", () => {
-    it("processes pathological long inputs in well under 100ms", () => {
-      // Feed a very long string that *almost* matches the default
-      // `/^\/api\/v1\//` pattern but never satisfies it. The default regex
-      // is fixed and anchored, so it cannot exhibit catastrophic
-      // backtracking. We assert an order-of-magnitude bound to catch any
-      // future regression that introduces ambiguous quantifiers.
-      const pathological = "/api/v1" + "/".repeat(50_000) + "x";
-      const start = Date.now();
+    it("strips only the prefix from an input that continues with 200,000 slashes", () => {
+      const pathological = "/api/v1" + "/".repeat(200_000) + "x";
       const result = pathological.replace(API_REGEX, "");
-      const elapsed = Date.now() - start;
-      // Safe-margin upper bound. Real measurements on Node 22 sit < 5ms.
-      expect(elapsed).toBeLessThan(100);
       // Sanity: the regex actually matched the prefix and stripped 8 chars
       // (`/api/v1/`).
       expect(result.length).toBe(pathological.length - "/api/v1/".length);
     });
 
-    it("handles a million-character non-matching input in well under 100ms", () => {
+    it("leaves a million-character input without the prefix unchanged", () => {
       const noMatch = "/cdn/" + "a".repeat(1_000_000);
-      const start = Date.now();
       const result = noMatch.replace(API_REGEX, "");
-      const elapsed = Date.now() - start;
-      expect(elapsed).toBeLessThan(100);
       // No match — pathname is returned unchanged.
       expect(result).toBe(noMatch);
     });
@@ -1691,9 +1834,10 @@ describe("apiPrefix + apiRegex (Task 15)", () => {
       // The apiPrefix "/different/" does NOT match the URL pathname, so the
       // pathname is left intact (`/api/v1/noimage.jpg`). The regex would
       // have stripped the prefix if it had been allowed to run, but the
-      // precedence rule skips the regex entirely. The resulting local path
-      // is `/api/v1/noimage.jpg` which is absolute → isValidPath rejects →
-      // pixel-serve returns the fallback image.
+      // precedence rule skips the regex entirely. baseDir has no
+      // `api/v1/noimage.jpg`, so the fallback image is returned. Its bytes are
+      // those of `noimage.jpg`, so the error is what tells the two apart.
+      const onError = vi.fn();
       const internalUrl = "http://localhost/api/v1/noimage.jpg";
       const result = await fetchImage(
         internalUrl,
@@ -1706,10 +1850,17 @@ describe("apiPrefix + apiRegex (Task 15)", () => {
           timeoutMs: 1000,
           maxBytes: 1024,
           apiPrefix: "/different/",
+          onError,
         },
       );
       const fallback = await FALLBACKIMAGES.normal();
       expect(result.equals(fallback)).toBe(true);
+      expect(onError.mock.calls).toEqual([
+        [
+          new Error("invalid local path: /api/v1/noimage.jpg"),
+          { phase: "fs", src: "/api/v1/noimage.jpg" },
+        ],
+      ]);
     });
 
     it("falls back to apiRegex when apiPrefix is not supplied", async () => {
@@ -2206,7 +2357,7 @@ describe("DNS rebinding mitigation via pinned http(s) agents (Task 3)", () => {
     // (lib/adapters/http.js) that an overrun there rejects with
     // `AxiosError.ERR_BAD_RESPONSE` and NO `.response` field (the socket is
     // destroyed before a full response is assembled). `requestNoRedirect`
-    // must treat that like any other transport failure (return null), and
+    // must treat that like any other transport failure (no response), and
     // `fetchFromNetwork` must report a `phase:"fetch"` error and resolve to
     // the bundled fallback rather than letting the rejection propagate.
     const maxContentLengthErr = Object.assign(
@@ -2236,10 +2387,12 @@ describe("DNS rebinding mitigation via pinned http(s) agents (Task 3)", () => {
     // in the same function also reports phase:"fetch" and falls back (e.g.
     // for a redirect-Location parse failure), so checking only
     // `fetchErrors.length > 0` would still pass even if the dedicated
-    // `if (!response)` guard this test targets were deleted. Asserting the
+    // `if ("cause" in result)` guard this test targets were deleted. Asserting the
     // exact message distinguishes the two.
     const reportedError = fetchErrors[0]?.[0] as Error | undefined;
     expect(reportedError?.message).toBe("network request returned no response");
+    expect(reportedError?.cause).toBe(maxContentLengthErr);
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 
   it("does not make the axios request when dns.lookup returns a private IP", async () => {
@@ -2258,6 +2411,58 @@ describe("DNS rebinding mitigation via pinned http(s) agents (Task 3)", () => {
     const fallback = await FALLBACKIMAGES.normal();
     expect(result.equals(fallback)).toBe(true);
     expect(axios.get).not.toHaveBeenCalled();
+  });
+
+  it("fetches an image from a host in the public part of 192.0.0.0/16", async () => {
+    setDnsLookup(async () => [{ address: "192.0.77.2", family: 4 }]);
+    vi.mocked(axios.get).mockResolvedValueOnce({
+      data: Buffer.from("cdn-image"),
+      headers: { "content-type": "image/jpeg" },
+      status: 200,
+      statusText: "OK",
+      config: {},
+    });
+    const onError = vi.fn();
+    const result = await fetchImage(
+      "https://allowed.test/img.jpg",
+      baseDir,
+      "localhost",
+      "normal",
+      /^\/api\/v1\//,
+      ["allowed.test"],
+      { timeoutMs: 1000, maxBytes: 1024, onError },
+    );
+    expect(result.equals(Buffer.from("cdn-image"))).toBe(true);
+    expect(axios.get).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("does not contact a host when one of its addresses is IPv6 outside global unicast", async () => {
+    // ::ffff:0:7f00:1 is the IPv4-translated form of 127.0.0.1.
+    setDnsLookup(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "::ffff:0:7f00:1", family: 6 },
+    ]);
+    const onError = vi.fn();
+    const result = await fetchImage(
+      "https://allowed.test/img.jpg",
+      baseDir,
+      "localhost",
+      "normal",
+      /^\/api\/v1\//,
+      ["allowed.test"],
+      { timeoutMs: 1000, maxBytes: 1024, onError },
+    );
+    const fallback = await FALLBACKIMAGES.normal();
+    expect(result.equals(fallback)).toBe(true);
+    expect(axios.get).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(
+      new Error(
+        "host allowed.test resolves to a private IP or DNS lookup failed",
+      ),
+      { phase: "fetch", src: "https://allowed.test/img.jpg" },
+    );
   });
 
   it("rebuilds and pins a fresh agent per redirect hop (each hop is independently validated)", async () => {
@@ -2873,5 +3078,624 @@ describe("onFallback callback threading (Phase 8)", () => {
     expect(result.equals(local)).toBe(true);
     expect(onFallback).not.toHaveBeenCalled();
     expect(axios.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("external fetches", () => {
+  const src = "https://allowed.test/img.jpg";
+  const publicAddress: LookupAddress[] = [
+    { address: "93.184.216.34", family: 4 },
+  ];
+  const timedOut = new DOMException(
+    "The operation was aborted due to timeout",
+    "TimeoutError",
+  );
+  const servers: http.Server[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const server of servers.splice(0)) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  /** Takes the place of the clock: the deadline passes when the test says so. */
+  const controlDeadline = (): {
+    signal: AbortSignal;
+    timeout: ReturnType<typeof vi.spyOn>;
+    pass: () => void;
+  } => {
+    const controller = new AbortController();
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValue(controller.signal);
+    return {
+      signal: controller.signal,
+      timeout,
+      pass: () => controller.abort(timedOut),
+    };
+  };
+
+  const fetchExternal = (
+    url: string = src,
+    options: { timeoutMs?: number; maxBytes?: number } = {},
+  ): {
+    result: Promise<Buffer>;
+    onError: ReturnType<typeof vi.fn>;
+    onFallback: ReturnType<typeof vi.fn>;
+  } => {
+    const onError = vi.fn();
+    const onFallback = vi.fn();
+    const result = fetchImage(
+      url,
+      baseDir,
+      "localhost",
+      "normal",
+      /^\/api\/v1\//,
+      ["allowed.test", "cdn.test"],
+      // Long, so that a slow host cannot reach a deadline no test is about.
+      { timeoutMs: 60_000, maxBytes: 1024, onError, onFallback, ...options },
+    );
+    return { result, onError, onFallback };
+  };
+
+  /**
+   * Starts a local server and lets the mocked `axios.get` run the real axios
+   * against it. The SSRF guard refuses loopback, so DNS answers a public address
+   * and only the socket is sent elsewhere.
+   */
+  const serve = async (
+    handler: http.RequestListener,
+    extraConfig: AxiosRequestConfig = {},
+  ): Promise<string> => {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { default: realAxios } =
+      await vi.importActual<typeof import("axios")>("axios");
+    vi.mocked(axios.get).mockImplementation((url, config) =>
+      realAxios.get(url, {
+        ...config,
+        ...extraConfig,
+        ...buildPinnedAgents("127.0.0.1", 4),
+      }),
+    );
+    const { port } = server.address() as AddressInfo;
+    return `http://allowed.test:${port}/img.jpg`;
+  };
+
+  const imageResponse = {
+    data: Buffer.from("image"),
+    headers: { "content-type": "image/jpeg" },
+    status: 200,
+    statusText: "OK",
+    config: {},
+  };
+  const redirectTo = (location: string): object => ({
+    data: Buffer.alloc(0),
+    headers: { location },
+    status: 302,
+    statusText: "Found",
+    config: {},
+  });
+
+  describe("the deadline", () => {
+    it("gives every redirect hop the same deadline instead of a new one", async () => {
+      const deadline = controlDeadline();
+      vi.mocked(axios.get)
+        .mockResolvedValueOnce(redirectTo("https://cdn.test/final.jpg"))
+        .mockResolvedValueOnce(imageResponse);
+
+      const { result, onError } = fetchExternal();
+
+      expect((await result).equals(imageResponse.data)).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+      expect(deadline.timeout).toHaveBeenCalledTimes(1);
+      expect(axios.get).toHaveBeenCalledTimes(2);
+      for (const [, config] of vi.mocked(axios.get).mock.calls) {
+        expect(config?.signal).toBe(deadline.signal);
+      }
+    });
+
+    it("falls back when DNS has not answered by the deadline, and ignores a later answer", async () => {
+      const deadline = controlDeadline();
+      let answer!: (addresses: LookupAddress[]) => void;
+      setDnsLookup(() => new Promise((resolve) => (answer = resolve)));
+
+      const { result, onError, onFallback } = fetchExternal();
+      expect(dns.lookup).toHaveBeenCalledTimes(1);
+      deadline.pass();
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+
+      answer(publicAddress);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(axios.get).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not start the next hop when the deadline passes between two hops", async () => {
+      const deadline = controlDeadline();
+      vi.mocked(axios.get).mockImplementationOnce(async () => {
+        deadline.pass();
+        return redirectTo("https://cdn.test/final.jpg");
+      });
+
+      const { result, onError, onFallback } = fetchExternal();
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(axios.get).toHaveBeenCalledTimes(1);
+      expect(dns.lookup).toHaveBeenCalledTimes(1);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+
+    // Node fires a timer with a longer delay than 2 ** 31 - 1 ms after 1 ms.
+    it.each([
+      [1000, 1000],
+      [2 ** 31 - 1, 2 ** 31 - 1],
+      [2 ** 31, 2 ** 31 - 1],
+      [Number.MAX_SAFE_INTEGER, 2 ** 31 - 1],
+    ])(
+      "turns a timeout of %d ms into a delay of %d ms for the deadline and for axios",
+      async (timeoutMs, expected) => {
+        const deadline = controlDeadline();
+        vi.mocked(axios.get).mockResolvedValueOnce(imageResponse);
+
+        const { result, onError } = fetchExternal(src, { timeoutMs });
+
+        expect((await result).equals(imageResponse.data)).toBe(true);
+        expect(onError).not.toHaveBeenCalled();
+        expect(deadline.timeout.mock.calls).toEqual([[expected]]);
+        expect(vi.mocked(axios.get).mock.calls[0]?.[1]?.timeout).toBe(expected);
+      },
+    );
+
+    it("waits for the answer when the timeout is longer than a Node timer can hold", async () => {
+      // The reply waits for a timer that is due after the 1 ms one an overflow
+      // would set. Timers of one process fire in the order they are due.
+      const url = await serve((_req, res) => {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "image/jpeg" });
+          res.end("image");
+        }, 20);
+      });
+
+      const { result, onError } = fetchExternal(url, { timeoutMs: 2 ** 31 });
+
+      expect((await result).equals(Buffer.from("image"))).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("ends a download that never goes silent and never finishes", async () => {
+      const deadline = controlDeadline();
+      let onClose!: () => void;
+      const closed = new Promise<void>((resolve) => (onClose = resolve));
+      const url = await serve((_req, res) => {
+        res.writeHead(200, { "content-type": "image/jpeg" });
+        let sent = 0;
+        const drip = setInterval(() => {
+          res.write(".");
+          if (++sent === 3) deadline.pass();
+        }, 5);
+        res.on("close", () => {
+          clearInterval(drip);
+          onClose();
+        });
+      });
+
+      const { result, onError, onFallback } = fetchExternal(url, {
+        maxBytes: 1_000_000,
+      });
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      await closed;
+    });
+
+    it("passes by itself, without a test in control of it", async () => {
+      setDnsLookup(() => new Promise(() => {}));
+
+      const { result, onError } = fetchExternal(src, { timeoutMs: 1 });
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect((onError.mock.calls[0]?.[0] as Error).cause).toMatchObject({
+        name: "TimeoutError",
+      });
+    });
+
+    it("stops listening to the deadline once the fetch is over", async () => {
+      const deadline = controlDeadline();
+      let duringDns = 0;
+      setDnsLookup(async () => {
+        await Promise.resolve();
+        duringDns = getEventListeners(deadline.signal, "abort").length;
+        return publicAddress;
+      });
+      vi.mocked(axios.get).mockResolvedValueOnce(imageResponse);
+
+      await fetchExternal().result;
+
+      expect(duringDns).toBe(1);
+      expect(getEventListeners(deadline.signal, "abort")).toHaveLength(0);
+    });
+  });
+
+  describe("what onError is told", () => {
+    /** Checks that a transport failure was reported once, and returns its cause. */
+    const causeOf = async (
+      { result, onError, onFallback }: ReturnType<typeof fetchExternal>,
+      failedUrl: string,
+    ): Promise<unknown> => {
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+      const [error, context] = onError.mock.calls[0] as [Error, unknown];
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toBe("network request returned no response");
+      expect(context).toEqual({ phase: "fetch", src: failedUrl });
+      return error.cause;
+    };
+
+    it("names the timeout when the deadline passes during DNS", async () => {
+      const deadline = controlDeadline();
+      setDnsLookup(() => new Promise(() => {}));
+
+      const fetched = fetchExternal();
+      deadline.pass();
+
+      expect(await causeOf(fetched, src)).toBe(timedOut);
+    });
+
+    it("names the timeout, not the next host, when the deadline passes between two hops", async () => {
+      const deadline = controlDeadline();
+      vi.mocked(axios.get).mockImplementationOnce(async () => {
+        deadline.pass();
+        return redirectTo("https://not-allowed.test/final.jpg");
+      });
+
+      expect(
+        await causeOf(fetchExternal(), "https://not-allowed.test/final.jpg"),
+      ).toBe(timedOut);
+    });
+
+    it("names the timeout and closes the connection when the deadline passes during the body", async () => {
+      const deadline = controlDeadline();
+      let onClose!: () => void;
+      const closed = new Promise<void>((resolve) => (onClose = resolve));
+      const url = await serve(
+        (_req, res) => {
+          res.on("close", onClose);
+          res.writeHead(200, { "content-type": "image/jpeg" });
+          res.write("the first bytes, and then nothing");
+        },
+        { onDownloadProgress: deadline.pass },
+      );
+
+      expect(await causeOf(fetchExternal(url), url)).toBe(timedOut);
+      await closed;
+    });
+
+    it("names the error of a refused connection, with the URL of the hop that failed", async () => {
+      const refused = Object.assign(
+        new Error("connect ECONNREFUSED 93.184.216.34:443"),
+        { code: "ECONNREFUSED" },
+      );
+      vi.mocked(axios.get)
+        .mockResolvedValueOnce(redirectTo("https://cdn.test/final.jpg"))
+        .mockRejectedValueOnce(refused);
+
+      expect(await causeOf(fetchExternal(), "https://cdn.test/final.jpg")).toBe(
+        refused,
+      );
+    });
+
+    it("names the size cap when the body is larger than allowed", async () => {
+      const url = await serve((_req, res) => {
+        res.writeHead(200, { "content-type": "image/jpeg" });
+        res.end(Buffer.alloc(1025));
+      });
+
+      expect(
+        await causeOf(fetchExternal(url, { maxBytes: 1024 }), url),
+      ).toMatchObject({
+        code: "ERR_BAD_RESPONSE",
+        message: "maxContentLength size of 1024 exceeded",
+      });
+    });
+
+    it("treats a 200 whose body was cut short as a failed transfer", async () => {
+      const url = await serve((_req, res) => {
+        res.writeHead(200, {
+          "content-type": "image/jpeg",
+          "content-length": 1000,
+        });
+        res.write("only the beginning", () => res.destroy());
+      });
+
+      expect(await causeOf(fetchExternal(url), url)).toMatchObject({
+        code: "ERR_BAD_RESPONSE",
+        message: "stream has been aborted",
+        response: { status: 200 },
+      });
+    });
+
+    it.each([200, 206, 299])(
+      "treats a rejection that carries status %d as a failed transfer",
+      async (status) => {
+        const rejection = Object.assign(new Error("stream has been aborted"), {
+          response: { status, headers: { "content-type": "image/jpeg" } },
+        });
+        vi.mocked(axios.get).mockRejectedValueOnce(rejection);
+
+        expect(await causeOf(fetchExternal(), src)).toBe(rejection);
+      },
+    );
+
+    it.each([
+      [199, "non-2xx status 199"],
+      [300, "redirect response missing Location header"],
+      [404, "non-2xx status 404"],
+      [500, "non-2xx status 500"],
+      [999, "non-2xx status 999"],
+    ])(
+      "takes a rejection that carries status %d as the answer of the server",
+      async (status, message) => {
+        vi.mocked(axios.get).mockRejectedValueOnce(
+          Object.assign(new Error("Request failed"), {
+            response: { status, headers: {} },
+          }),
+        );
+
+        const { result, onError, onFallback } = fetchExternal();
+
+        expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+        expect(onFallback).toHaveBeenCalledTimes(1);
+        expect(onError.mock.calls).toEqual([
+          [new Error(message), { phase: "fetch", src }],
+        ]);
+        expect((onError.mock.calls[0]?.[0] as Error).cause).toBeUndefined();
+      },
+    );
+
+    it("reports an unexpected error as it is, with the URL of the hop that failed", async () => {
+      vi.mocked(axios.get)
+        .mockResolvedValueOnce(redirectTo("https://cdn.test/final.jpg"))
+        .mockResolvedValueOnce({ ...imageResponse, data: undefined });
+
+      const { result, onError, onFallback } = fetchExternal();
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls).toEqual([
+        [
+          expect.any(TypeError),
+          { phase: "fetch", src: "https://cdn.test/final.jpg" },
+        ],
+      ]);
+    });
+
+    const respondWith = (response: object): void => {
+      vi.mocked(axios.get).mockResolvedValue(response);
+    };
+    const noResponse = "network request returned no response";
+
+    it.each<[string, () => void, string]>([
+      [
+        "a timeout",
+        (): void => {
+          const deadline = controlDeadline();
+          vi.mocked(axios.get).mockImplementationOnce(async () => {
+            deadline.pass();
+            throw new Error("canceled");
+          });
+        },
+        noResponse,
+      ],
+      [
+        "a timeout between two hops",
+        (): void => {
+          const deadline = controlDeadline();
+          vi.mocked(axios.get).mockImplementationOnce(async () => {
+            deadline.pass();
+            return redirectTo("https://cdn.test/final.jpg");
+          });
+        },
+        noResponse,
+      ],
+      [
+        "a refused connection",
+        (): void => {
+          vi.mocked(axios.get).mockRejectedValue(new Error("ECONNREFUSED"));
+        },
+        noResponse,
+      ],
+      [
+        "an HTTP error",
+        (): void => respondWith({ ...imageResponse, status: 503 }),
+        "non-2xx status 503",
+      ],
+      [
+        "a content type that is no image",
+        (): void =>
+          respondWith({
+            ...imageResponse,
+            headers: { "content-type": "text/html" },
+          }),
+        `disallowed content-type text/html for ${src}`,
+      ],
+      [
+        "a redirect without a target",
+        (): void => respondWith({ ...imageResponse, status: 302, headers: {} }),
+        "redirect response missing Location header",
+      ],
+      [
+        "a redirect to a malformed URL",
+        (): void => respondWith(redirectTo("http://[")),
+        "Invalid URL",
+      ],
+      [
+        "a redirect to another protocol",
+        (): void => respondWith(redirectTo("ftp://allowed.test/img.jpg")),
+        "disallowed protocol ftp:",
+      ],
+      [
+        "a redirect to a host that is not allowed",
+        (): void => respondWith(redirectTo("https://other.test/img.jpg")),
+        "host other.test not in allowedNetworkList",
+      ],
+      [
+        "too many redirects",
+        (): void => respondWith(redirectTo(src)),
+        "exceeded maxRedirects=3",
+      ],
+      [
+        "a private address",
+        mockDnsPrivate,
+        "host allowed.test resolves to a private IP or DNS lookup failed",
+      ],
+    ])(
+      "reports %s once even when the placeholder cannot be read",
+      async (_name, arrange, message) => {
+        arrange();
+        const unreadable = new Error("EMFILE: too many open files");
+        vi.spyOn(FALLBACKIMAGES, "normal").mockRejectedValue(unreadable);
+
+        const { result, onError, onFallback } = fetchExternal();
+
+        // The caller has to learn about the placeholder, so that is not swallowed.
+        await expect(result).rejects.toBe(unreadable);
+        expect(onFallback).toHaveBeenCalledTimes(1);
+        expect(
+          onError.mock.calls.map(([err]) => (err as Error).message),
+        ).toEqual([message]);
+      },
+    );
+
+    it("names the requested URL, not the last hop, when there are too many redirects", async () => {
+      for (const hop of [1, 2, 3, 4]) {
+        vi.mocked(axios.get).mockResolvedValueOnce(
+          redirectTo(`https://cdn.test/${hop}.jpg`),
+        );
+      }
+
+      const { result, onError, onFallback } = fetchExternal();
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(axios.get).toHaveBeenCalledTimes(4);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls).toEqual([
+        [new Error("exceeded maxRedirects=3"), { phase: "fetch", src }],
+      ]);
+    });
+
+    it("reports a URL that cannot be parsed once, without a second report for the local path", async () => {
+      const url = "http://[x/img.jpg";
+
+      const { result, onError, onFallback } = fetchExternal(url);
+
+      expect((await result).equals(await FALLBACKIMAGES.normal())).toBe(true);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls).toEqual([
+        [expect.any(TypeError), { phase: "fetch", src: url }],
+      ]);
+      expect(axios.get).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("raceWithSignal", () => {
+  it("does not start the work when the signal has aborted already", async () => {
+    const reason = new Error("too late");
+    const work = vi.fn(async () => "done");
+
+    await expect(raceWithSignal(work, AbortSignal.abort(reason))).rejects.toBe(
+      reason,
+    );
+    expect(work).not.toHaveBeenCalled();
+  });
+
+  it("rejects with the reason of the signal and swallows a later failure of the work", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const controller = new AbortController();
+      const reason = new Error("too late");
+      let fail!: (err: Error) => void;
+      const race = raceWithSignal(
+        () => new Promise((_, reject) => (fail = reject)),
+        controller.signal,
+      );
+      controller.abort(reason);
+      await expect(race).rejects.toBe(reason);
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+
+      fail(new Error("later"));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("settles as the work does and then stops listening to the signal", async () => {
+    const { signal } = new AbortController();
+    const failure = new Error("no such host");
+
+    await expect(raceWithSignal(async () => "done", signal)).resolves.toBe(
+      "done",
+    );
+    await expect(
+      raceWithSignal(() => Promise.reject(failure), signal),
+    ).rejects.toBe(failure);
+    await expect(
+      raceWithSignal(() => {
+        throw failure;
+      }, signal),
+    ).rejects.toBe(failure);
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+});
+
+describe("a local file over the size limit", () => {
+  it("is reported once even when the placeholder cannot be read", async () => {
+    const unreadable = new Error("EMFILE: too many open files");
+    const spy = vi
+      .spyOn(FALLBACKIMAGES, "normal")
+      .mockRejectedValue(unreadable);
+    try {
+      const onError = vi.fn();
+      const onFallback = vi.fn();
+      const { size } = await fsp.stat(path.join(baseDir, "noimage.jpg"));
+
+      await expect(
+        readLocalImage(
+          "noimage.jpg",
+          baseDir,
+          "normal",
+          size - 1,
+          onError,
+          onFallback,
+        ),
+      ).rejects.toBe(unreadable);
+      expect(onFallback).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls).toEqual([
+        [
+          new Error(
+            `local file noimage.jpg exceeds maxDownloadBytes (${size} > ${size - 1})`,
+          ),
+          { phase: "fs", src: "noimage.jpg" },
+        ],
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

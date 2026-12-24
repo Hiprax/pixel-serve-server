@@ -1,7 +1,7 @@
 import path from "node:path";
 import * as fs from "node:fs/promises";
 import { createHash } from "node:crypto";
-import sharp, { FormatEnum, ResizeOptions } from "sharp";
+import sharp, { FormatEnum, ResizeOptions, SharpOptions } from "sharp";
 import type { Request, Response, NextFunction } from "express";
 import type {
   PixelServeOptions,
@@ -16,20 +16,24 @@ import {
   allowedFormats,
   API_REGEX,
   FALLBACKIMAGES,
+  MAX_TIMER_MS,
   mimeTypes,
 } from "./variables";
 import {
+  decodeOrKeep,
   fetchImage,
+  internalUrlToLocalPath,
   isValidPath,
   readLocalImage,
-  resolveInternalLocalPath,
+  stripLeadingSlashes,
 } from "./functions";
+import { runHook } from "./hooks";
 import { renderOptions, renderUserData } from "./renders";
 import type { ParsedOptions } from "./schema";
 
 /**
- * Best-effort observability hook dispatcher. Swallows hook errors so a buggy
- * logger never crashes a request. Returns void.
+ * Best-effort dispatcher for the `onError` hook. `runHook` contains a throwing
+ * or rejecting hook, so neither can break the request or end the process.
  */
 const reportError = (
   hook: PixelServeOnError | undefined,
@@ -37,29 +41,19 @@ const reportError = (
   context: PixelServeErrorContext,
 ): void => {
   if (!hook) return;
-  try {
-    hook(err, context);
-  } catch {
-    // intentionally suppressed — observability must never break the response
-  }
+  runHook(() => hook(err, context));
 };
 
 /**
- * Best-effort observability hook dispatcher for the success / 304 / hard-
- * fallback paths. Swallows hook errors so a buggy logger never crashes a
- * request. Returns void. Mirrors `reportError`'s contract so consumers can
- * rely on the same dispatch guarantees for both observability surfaces.
+ * Best-effort dispatcher for the `onComplete` hook on the success / 304 /
+ * hard-fallback paths, with the same guarantees as `reportError`.
  */
 const safeOnComplete = (
   hook: PixelServeOnComplete | undefined,
   context: PixelServeCompletionContext,
 ): void => {
   if (!hook) return;
-  try {
-    hook(context);
-  } catch {
-    // intentionally suppressed — observability must never break the response
-  }
+  runHook(() => hook(context));
 };
 
 /**
@@ -78,12 +72,52 @@ const elapsedMs = (start: bigint): number => {
   return whole + remainder;
 };
 
+const FILENAME_MAX_LEN = 100;
+const ASCII_FALLBACK_DEFAULT = "image";
+
+/**
+ * The Cache-Control values that do not come from the options. A soft or
+ * hard fallback serves a bundled placeholder, never the requested bytes, so
+ * it must never inherit the long-lived, real-image cache policy — otherwise
+ * a transient failure gets cached as if it were permanent. The answer to a
+ * private request depends on who asks, so even its placeholder must not be
+ * stored by a shared cache.
+ */
+const DEFAULT_CACHE_CONTROL =
+  "public, max-age=86400, stale-while-revalidate=604800";
+const FALLBACK_CACHE_CONTROL = "public, max-age=60";
+const PRIVATE_CACHE_CONTROL = "private, no-cache";
+const PRIVATE_FALLBACK_CACHE_CONTROL = "private, max-age=60";
+
+/**
+ * The output formats that have no transparency here: JPEG never has it, and
+ * Sharp compresses TIFF as JPEG by default.
+ */
+const FORMATS_WITHOUT_ALPHA: readonly ImageFormat[] = ["jpeg", "jpg", "tiff"];
+
+/**
+ * The number of channels, by colour space, of an image whose transparency Sharp
+ * handles exactly: 8 bits a channel, with colour and one alpha channel. With a
+ * further channel, such as a saved selection, `resize` takes that one for alpha
+ * and `flatten` throws. In some of the colour spaces that are missing here, such
+ * as Lab, white or what is blended with it comes out as another colour. A TIFF
+ * with 32 bits a channel can be in these two spaces as well. Sharp handles it
+ * too if its values are on a scale from 0 to 255, and misreads others, converted
+ * or not.
+ */
+const CHANNELS_WITH_ALPHA: Readonly<Record<string, number>> = {
+  srgb: 4,
+  "b-w": 2,
+};
+
 /**
  * Derives an ASCII-safe filename and an RFC 5987 / RFC 6266
  * `filename*=UTF-8''<percent-encoded>` parameter for use in
  * `Content-Disposition`.
  *
  *  - Strips query strings and URL fragments before extracting basename.
+ *  - Percent-decodes an `http(s)` URL once, so the name is that of the file and
+ *    not its spelling in the URL.
  *  - Strips the existing extension and replaces it with the encoded output
  *    format extension supplied by the caller.
  *  - Maps every non-printable-ASCII / forbidden-header byte to `_` for the
@@ -91,23 +125,9 @@ const elapsedMs = (start: bigint): number => {
  *  - Percent-encodes the original (UTF-8) basename for the `filename*=`
  *    parameter so unicode names round-trip cleanly.
  *  - Caps both parameters to a sane length so absurd filenames cannot bloat
- *    the response header. The cap is applied AFTER the extension is appended
- *    so the extension is never truncated.
+ *    the response header. The cap leaves room for the extension, which is never
+ *    truncated, and never cuts through a character.
  */
-const FILENAME_MAX_LEN = 100;
-const ASCII_FALLBACK_DEFAULT = "image";
-
-/**
- * Shared Cache-Control values so the happy path, both fallback paths, and
- * (in a later phase) the 304 short-circuits cannot drift apart. A soft or
- * hard fallback serves a bundled placeholder, never the requested bytes, so
- * it must never inherit the long-lived, real-image cache policy — otherwise
- * a transient failure gets cached as if it were permanent.
- */
-const DEFAULT_CACHE_CONTROL =
-  "public, max-age=86400, stale-while-revalidate=604800";
-const FALLBACK_CACHE_CONTROL = "public, max-age=60";
-
 export const buildFilename = (
   rawSrc: string | undefined,
   outputFormat: string,
@@ -115,7 +135,13 @@ export const buildFilename = (
   const ext = outputFormat;
   // strip query + fragment, then take basename (URL or path-shaped)
   const stripped = (rawSrc ?? "").split("#")[0]!.split("?")[0]!;
-  const baseWithExt = path.basename(stripped);
+  // Decoded before the basename is taken, so an encoded `/` cannot become part
+  // of the name.
+  const decoded =
+    stripped.startsWith("http://") || stripped.startsWith("https://")
+      ? decodeOrKeep(stripped)
+      : stripped;
+  const baseWithExt = path.basename(decoded);
   const baseNoExt =
     baseWithExt && baseWithExt !== "/" && baseWithExt !== "\\"
       ? path.basename(baseWithExt, path.extname(baseWithExt))
@@ -146,60 +172,63 @@ export const buildFilename = (
   // encodeURIComponent and then re-encode the few characters it leaves alone
   // that are still illegal inside a quoted parameter value per RFC 5987
   // (`'*` are reserved in attr-char; `()<>@,;:\"/[]?={}` are tspecials).
+  // The same length cap applies to the encoded form. Characters are added whole
+  // (`for…of` yields code points, not UTF-16 halves), so the cap cannot cut
+  // through a `%XX` triplet or a multi-byte UTF-8 sequence.
   const utfBase = baseNoExt.length > 0 ? baseNoExt : ASCII_FALLBACK_DEFAULT;
-  const encodedBase = encodeURIComponent(utfBase).replace(
-    /['()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  // Apply the same overall length cap to the encoded form (percent-encoded
-  // bytes count toward the limit so very long unicode names stay bounded).
-  let truncatedEncoded = encodedBase.slice(0, maxBase);
-  // The slice may land INSIDE a `%XX` triplet (e.g., cutting `%E4%B8` to
-  // `%E4%B` for a long CJK name). Strict RFC 3986 / RFC 5987 parsers reject
-  // partial percent-encodings, so walk back to the nearest `%` and drop any
-  // incomplete trailing sequence. Triplets that fit (`len - lastPercent >= 3`)
-  // are kept verbatim.
-  const lastPercent = truncatedEncoded.lastIndexOf("%");
-  if (lastPercent >= 0 && truncatedEncoded.length - lastPercent < 3) {
-    truncatedEncoded = truncatedEncoded.slice(0, lastPercent);
+  let encodedBase = "";
+  for (const character of utfBase) {
+    const encoded = encodeURIComponent(character).replace(
+      /['()*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    if (encodedBase.length + encoded.length > maxBase) break;
+    encodedBase += encoded;
   }
-  // The truncation may also leave an incomplete UTF-8 multi-byte sequence
-  // (e.g., `%E4` is a valid percent-encoded byte but `0xE4` alone is not
-  // valid UTF-8 — it is the lead byte of a 3-byte sequence). Walk back past
-  // any trailing UTF-8 lead bytes that lost their continuation bytes so the
-  // header value decodes cleanly under strict UTF-8 parsers. Each triplet
-  // occupies exactly 3 characters (`%XX`) so the lookback is bounded.
-  while (truncatedEncoded.length >= 3) {
-    const tail = truncatedEncoded.slice(-3);
-    if (tail[0] !== "%") break;
-    const byte = parseInt(tail.slice(1), 16);
-    // 0xC0-0xFD are UTF-8 lead bytes (2-byte through 6-byte sequences in the
-    // historical encoding; only 2-4 byte sequences are valid today). A lead
-    // byte at the very end has no continuation byte after it, so drop it.
-    // Continuation bytes (0x80-0xBF) sitting alone at the end without their
-    // preceding lead byte are also invalid and must be dropped — keep walking
-    // back until we find an ASCII byte or a complete multi-byte sequence.
-    if (byte >= 0xc0 && byte <= 0xfd) {
-      truncatedEncoded = truncatedEncoded.slice(0, -3);
-      break;
-    }
-    if (byte >= 0x80 && byte <= 0xbf) {
-      // Standalone continuation byte: drop it and re-evaluate the new tail.
-      truncatedEncoded = truncatedEncoded.slice(0, -3);
-      continue;
-    }
-    break;
-  }
-  const encodedFilename = `${truncatedEncoded}.${ext}`;
+  const encodedFilename = `${encodedBase}.${ext}`;
 
   return { asciiFilename, encodedFilename };
+};
+
+/**
+ * Computes the `Cache-Control` of a genuine private image.
+ *
+ *  - `privateCacheControl` wins and is used as it is.
+ *  - `cacheControl` is used as it is when it already keeps shared caches from
+ *    storing the image: it has a bare `private`, or `no-store`. `private="x"`
+ *    does not count, because it covers the header `x` only, and neither does
+ *    `no-store` beside `must-understand`, which tells a cache to ignore it.
+ *  - Otherwise the browser may keep the image but has to ask before each use, so
+ *    `getUserFolder` decides again, for example after a logout. The lifetime in
+ *    `cacheControl` was chosen for public images and would skip that check.
+ */
+export const resolvePrivateCacheControl = (
+  privateCacheControl: string | undefined,
+  cacheControl: string | undefined,
+): string => {
+  if (privateCacheControl !== undefined) return privateCacheControl;
+  if (cacheControl === undefined) return PRIVATE_CACHE_CONTROL;
+  // A quoted string can contain commas and directive names. One that is never
+  // closed runs to the end, so nothing after it is taken for a directive.
+  const directives = cacheControl
+    .replace(/"(?:[^"\\]|\\.)*"?/gs, '""')
+    .split(",");
+  // Only spaces and tabs may surround a directive; `trim` strips more.
+  const has = (name: string): boolean =>
+    directives.some((directive) =>
+      new RegExp(`^[ \\t]*${name}[ \\t]*$`, "i").test(directive),
+    );
+  return has("private") || (has("no-store") && !has("must-understand"))
+    ? cacheControl
+    : PRIVATE_CACHE_CONTROL;
 };
 
 /**
  * Returns a stable source identifier for the deterministic ETag.
  *
  *  - Local files contribute `mtimeMs:size`, so any edit to the underlying
- *    file invalidates the cache key. The local-file branch is gated behind
+ *    file invalidates the cache key. A leading `/` is ignored, as in
+ *    `readLocalImage`. The local-file branch is gated behind
  *    `isValidPath` so a traversal / out-of-tree `src` is rejected BEFORE
  *    `fs.stat` ever runs — without this gate, a traversal `src` that happens
  *    to reference an existing file outside `baseDir` would still `fs.stat`
@@ -208,16 +237,15 @@ export const buildFilename = (
  *    actually serves for the same rejected path.
  *  - An `http(s)` src whose host matches the configured `options.websiteURL`
  *    (the "internal host" case) is resolved to its on-disk path via
- *    `resolveInternalLocalPath` — the same helper `fetchImage` uses to
+ *    `internalUrlToLocalPath` — the same helper `fetchImage` uses to
  *    decide whether to read locally instead of over the network — and falls
  *    through to the SAME local-file branch below, so its ETag tracks the
- *    underlying file's `mtime:size` rather than the immutable URL string.
- *    Without this, overwriting the on-disk file behind an internal-host URL
- *    never changes its ETag, so a client can be served a stale `304`
- *    forever.
- *  - Any other `http(s)` URL contributes the resolved URL string. The
- *    framework cannot cheaply re-fetch HEAD per request, so the URL is the
- *    strongest identifier available without paying for the body.
+ *    underlying file's `mtime:size` rather than the immutable URL string,
+ *    which stays the same when the file behind it is overwritten.
+ *  - Any other `http(s)` URL contributes the URL string (`url:<src>`), the
+ *    strongest identifier available without paying for the body. It stays the
+ *    same when the image behind the URL changes, so the middleware does not
+ *    use it and hashes the processed bytes of an external image instead.
  *  - A local file (direct path OR resolved from an internal-host URL) whose
  *    size exceeds the optional `options.maxBytes` returns `null` instead of
  *    a `file:` identifier: `readLocalImage` refuses to serve a file that
@@ -241,9 +269,10 @@ export const buildSourceIdentifier = async (
   if (!src) return null;
 
   const statLocalFile = async (localPath: string): Promise<string | null> => {
-    if (!(await isValidPath(baseDir, localPath))) return null;
+    const relativePath = stripLeadingSlashes(localPath);
+    if (!(await isValidPath(baseDir, relativePath))) return null;
     try {
-      const resolved = path.resolve(baseDir, localPath);
+      const resolved = path.resolve(baseDir, relativePath);
       const stats = await fs.stat(resolved);
       if (options?.maxBytes !== undefined && stats.size > options.maxBytes) {
         return null;
@@ -255,7 +284,7 @@ export const buildSourceIdentifier = async (
   };
 
   if (src.startsWith("http://") || src.startsWith("https://")) {
-    const internalLocalPath = resolveInternalLocalPath(
+    const internalLocalPath = internalUrlToLocalPath(
       src,
       options?.websiteURL,
       options?.apiRegex ?? API_REGEX,
@@ -271,6 +300,14 @@ export const buildSourceIdentifier = async (
 };
 
 /**
+ * Part of the key of every deterministic ETag. The source identifier changes with
+ * the file, this number with what is made of it: raise it whenever the same file
+ * and request give other bytes than before, after an upgrade of Sharp too.
+ * Otherwise a client that has the old image keeps getting a `304` for it.
+ */
+const ETAG_KEY_VERSION = 2;
+
+/**
  * Builds the deterministic SHA-256 ETag from the resolved user data + source
  * identifier. The result is wrapped in double-quotes per RFC 7232.
  *
@@ -279,6 +316,9 @@ export const buildSourceIdentifier = async (
  * `js/weak-cryptographic-algorithm` does not affect ETag correctness in
  * practice, but a modern hash keeps static analysis green and removes any
  * theoretical concern about a third party forging a matching ETag.
+ *
+ * For a private request, the middleware passes the identifier of
+ * `buildSourceIdentifier` followed by `|` and the resolved folder of the file.
  */
 export const buildDeterministicEtag = (
   fields: {
@@ -294,6 +334,7 @@ export const buildDeterministicEtag = (
   sourceIdentifier: string,
 ): string => {
   const key = JSON.stringify({
+    v: ETAG_KEY_VERSION,
     src: fields.src ?? "",
     w: fields.width ?? "",
     h: fields.height ?? "",
@@ -308,10 +349,46 @@ export const buildDeterministicEtag = (
 };
 
 /**
+ * Tells whether the `If-None-Match` header of a GET or HEAD request matches
+ * `etag` (RFC 9110 §13.1.2). `*` matches anything. Otherwise one tag of the list
+ * has to be the same, ignoring a `W/` prefix: the comparison is weak, and a
+ * proxy may have weakened the tag. Splitting on commas is safe, because `etag`
+ * has none and no tag can contain the quotes that are part of it.
+ *
+ * With any other method the header is ignored, as Express does, because a match
+ * is answered with a 304 and only GET and HEAD allow one.
+ */
+const etagMatches = (req: Request, etag: string): boolean => {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const header = req.headers["if-none-match"];
+  if (header === undefined) return false;
+  if (header === "*") return true;
+  return header
+    .split(",")
+    .some((tag) => tag.trim().replace(/^W\//, "") === etag);
+};
+
+/**
+ * Sends a body with `res.end`. `res.send` would add an ETag where this
+ * middleware sends none, and answer 304 by a check of its own.
+ *
+ * A HEAD response states the length but writes nothing: Node.js would drop the
+ * body, or throw if the server was created with `rejectNonStandardBodyWrites`.
+ */
+const sendBody = (req: Request, res: Response, body: Buffer): void => {
+  res.setHeader("Content-Length", body.length);
+  if (req.method === "HEAD") {
+    res.end();
+  } else {
+    res.end(body);
+  }
+};
+
+/**
  * @typedef {Object} Options
  * @property {string} baseDir - The base directory for public image files.
  * @property {function(string): string} idHandler - A function to handle user IDs.
- * @property {function(string, Request): Promise<string>} getUserFolder - Asynchronous function to retrieve user-specific folders.
+ * @property {function(Request, string): Promise<string>} getUserFolder - Asynchronous function to retrieve user-specific folders.
  * @property {string} websiteURL - The base URL of the website for internal link resolution.
  * @property {RegExp} apiRegex - Regex to parse API endpoints from URLs.
  * @property {string[]} allowedNetworkList - List of allowed network domains for external image fetching.
@@ -323,9 +400,10 @@ export const buildDeterministicEtag = (
  */
 const raceWithTimeout = async <T>(
   promise: Promise<T>,
-  ms: number,
+  timeoutMs: number,
   label: string,
 ): Promise<T> => {
+  const ms = Math.min(timeoutMs, MAX_TIMER_MS);
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
@@ -343,6 +421,26 @@ const raceWithTimeout = async <T>(
 };
 
 /**
+ * Resolves `target` with `fs.realpath`, even when it does not exist: the deepest
+ * ancestor that can be resolved is, and the rest is appended as it is written.
+ * Returns the lexical path when nothing can be resolved.
+ */
+const realpathOfExistingPart = async (target: string): Promise<string> => {
+  const lexical = path.resolve(target);
+  let existing = lexical;
+  for (;;) {
+    try {
+      const real = await fs.realpath(existing);
+      return path.join(real, path.relative(existing, lexical));
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return lexical;
+      existing = parent;
+    }
+  }
+};
+
+/**
  * Verifies that `candidate` is contained within `rootDir`. Used to enforce
  * `getUserFolderRootDir` containment so a buggy or malicious `getUserFolder`
  * implementation cannot expand the framework's filesystem surface area
@@ -350,18 +448,20 @@ const raceWithTimeout = async <T>(
  *
  * Both the **root** and the **candidate** are normalized via `fs.realpath`
  * before the containment check. This catches symlink escapes (a path that
- * lexically lives inside the root but whose final segment is a symlink
- * pointing outward) at the containment layer rather than waiting for the
- * downstream `isValidPath` read. When `fs.realpath` fails — typically
- * because the candidate is a lazy per-user directory that doesn't exist
- * yet — the function falls back to the lexical `path.resolve` value so
- * containment can still be evaluated; the descendant `isValidPath()`
- * check then realpaths the actual file before reading.
+ * lexically lives inside the root but leads out of it through a symlink).
+ * Nothing later would: `isValidPath` checks that a file is inside the
+ * candidate, not that the candidate is inside the root.
  *
- * The optional `preResolvedRoot` parameter lets the middleware factory
- * cache the resolved root path once at startup and skip the per-request
- * `fs.realpath` syscall on the root side. When supplied, the function
- * treats it as the already-resolved value.
+ * Neither has to exist yet, as with a lazy per-user directory or a root that
+ * is still to be created. The part that exists is resolved and the rest is
+ * appended, so the two are always compared in the same form. A dangling symlink
+ * counts as a name that does not exist yet; once its target exists, the target
+ * is what is checked.
+ *
+ * The optional `preResolvedRoot` parameter lets the middleware pass the real
+ * path of the root once it is known and skip the per-request `fs.realpath`
+ * syscall on the root side. When supplied, the function treats it as the
+ * already-resolved value, so it has to be a real path.
  *
  * Returns `true` when the candidate is inside the root (or equal to it).
  * Returns `false` for empty inputs and any escape detected lexically or
@@ -373,35 +473,8 @@ export const isInsideRoot = async (
   preResolvedRoot?: string,
 ): Promise<boolean> => {
   if (!rootDir || !candidate) return false;
-  let realRoot: string;
-  if (preResolvedRoot !== undefined) {
-    // The factory already paid the realpath cost — use the cached value.
-    realRoot = preResolvedRoot;
-  } else {
-    try {
-      realRoot = await fs.realpath(path.resolve(rootDir));
-    } catch {
-      // Root does not exist or is unreadable; fall back to lexical resolve
-      // so a not-yet-created root tree can still be evaluated. Symlink
-      // escapes from this branch are out of scope — the caller opted into a
-      // root that does not exist yet, and any descendant `isValidPath`
-      // check will still realpath the final candidate before reading.
-      realRoot = path.resolve(rootDir);
-    }
-  }
-
-  const lexicalCandidate = path.resolve(candidate);
-  // Resolve the candidate through realpath so a `getUserFolder` result that
-  // is a symlink pointing outside the root is caught here rather than
-  // silently passing the lexical-prefix check. When the candidate does not
-  // exist on disk yet, fall back to the lexical resolve — the descendant
-  // isValidPath() check will realpath the final file before reading.
-  let realCandidate: string;
-  try {
-    realCandidate = await fs.realpath(lexicalCandidate);
-  } catch {
-    realCandidate = lexicalCandidate;
-  }
+  const realRoot = preResolvedRoot ?? (await realpathOfExistingPart(rootDir));
+  const realCandidate = await realpathOfExistingPart(candidate);
   if (realRoot === realCandidate) return true;
   const relative = path.relative(realRoot, realCandidate);
   if (relative === "" || relative === ".") return true;
@@ -409,12 +482,15 @@ export const isInsideRoot = async (
 };
 
 /**
- * Resolves a configured `getUserFolderRootDir` to its canonical realpath
- * once at middleware-factory time. Returns the lexically-resolved path
- * when the directory does not yet exist or `fs.realpath` fails so a lazy
- * containment root can still be evaluated against future requests.
+ * Resolves a containment root to its canonical realpath. Returns the
+ * lexically-resolved path when the directory does not exist yet or
+ * `fs.realpath` fails.
  *
- * Exported so consumers can pre-resolve their own roots for unit tests.
+ * Do not keep that lexical path as the root: if the directory appears later
+ * behind a symlink, every folder inside it would look like an escape. The two
+ * results cannot be told apart, so the middleware does not call this function.
+ *
+ * Exported so consumers can resolve their own roots.
  */
 export const resolveRootDir = async (rootDir: string): Promise<string> => {
   try {
@@ -519,16 +595,16 @@ const headLooksLikeSvg = (head: string): boolean => {
  * Detects whether a buffer is an SVG by inspecting its leading bytes for
  * common SVG / XML markers. Tolerates UTF-8 BOM, UTF-16 BE/LE BOMs, leading
  * ASCII whitespace (incl. whitespace BEFORE a BOM), `<?xml` prologs, and
- * `<!--` comments preceding the `<svg` root element. Reads up to 4 KiB so
- * pathologically large XML prologs cannot push `<svg` out of the inspection
- * window. A `<!DOCTYPE …>` prolog is recognized the same way — and when the
- * prolog names `svg` as the DOCTYPE's root element (`<!doctype svg`), that
- * alone is treated as conclusive, even if an oversized internal subset (a
- * billion-laughs entity-bomb DTD) pushes the `<svg` root past the 4 KiB
- * window. This DOCTYPE-root signal fires whether the buffer opens directly
- * with `<!doctype` OR the DOCTYPE sits behind an `<?xml …?>` declaration or
- * an XML comment (see `DOCTYPE_SVG_ROOT`), so the entity-bomb defense is not
- * limited to the bare-`<!doctype`-first shape.
+ * `<!--` comments preceding the `<svg` root element. Reads up to 4 KiB. An SVG
+ * whose prolog is longer, such as one behind a long comment, can be missed, so
+ * the pipeline checks Sharp's `metadata().format` as well. A `<!DOCTYPE …>`
+ * prolog is recognized the same way — and when the prolog names `svg` as the
+ * DOCTYPE's root element (`<!doctype svg`), that alone is treated as conclusive,
+ * even if an oversized internal subset (a billion-laughs entity-bomb DTD) pushes
+ * the `<svg` root past the 4 KiB window. This DOCTYPE-root signal fires whether
+ * the buffer opens directly with `<!doctype` OR the DOCTYPE sits behind an
+ * `<?xml …?>` declaration or an XML comment (see `DOCTYPE_SVG_ROOT`), so the
+ * entity-bomb defense is not limited to the bare-`<!doctype`-first shape.
  *
  * The detector is intentionally conservative — any buffer that looks even
  * vaguely SVG-shaped is rejected when `allowSvgInput` is false. This guards
@@ -595,8 +671,7 @@ export const looksLikeSvg = (buf: Buffer): boolean => {
 
   // Read up to 4 KiB (was 1 KiB) as latin1 to avoid utf8 decode cost; SVG is
   // ASCII so latin1 round-trips every meaningful byte. The wider window
-  // covers pathological XML prologs that pad with comments / DOCTYPE before
-  // `<svg`.
+  // covers longer XML prologs, with comments or a DOCTYPE before `<svg`.
   const head = buf
     .subarray(start, Math.min(buf.length, start + 4096))
     .toString("latin1")
@@ -613,11 +688,13 @@ export const looksLikeSvg = (buf: Buffer): boolean => {
  * @param {NextFunction} next - The Express next function.
  * @param {ParsedOptions} parsedOptions - Already-validated options produced
  *   once by `registerServe`. The Zod schema parse is paid at factory time
- *   so the request hot path is purely arithmetic — see Task 4.
- * @param {string | undefined} cachedRealRoot - Optional pre-resolved
- *   realpath of `options.getUserFolderRootDir`, populated once by the
- *   middleware factory so per-request containment checks do not pay a
- *   fresh `fs.realpath` syscall on the root side.
+ *   so the request hot path is purely arithmetic.
+ * @param {string} privateCacheControl - `Cache-Control` of a private image,
+ *   computed once by `registerServe`.
+ * @param {string | undefined} cachedRealRoot - Real path of
+ *   `options.getUserFolderRootDir`, so the containment check does not pay a
+ *   fresh `fs.realpath` syscall on the root side. `undefined` when the root
+ *   could not be resolved; the check then resolves it itself.
  * @returns {Promise<void>}
  */
 const serveImage = async (
@@ -625,6 +702,7 @@ const serveImage = async (
   res: Response,
   next: NextFunction,
   parsedOptions: ParsedOptions,
+  privateCacheControl: string,
   cachedRealRoot?: string,
 ): Promise<void> => {
   // Monotonic timestamp captured at the top of every request so the onComplete
@@ -632,6 +710,19 @@ const serveImage = async (
   // (200 happy path, 304 cached short-circuit, or fallback path) was taken.
   const startedAt = process.hrtime.bigint();
   let requestedType: ImageType = "normal";
+  let isPrivate = false;
+  // Every image and every 304 takes its Cache-Control from here, so the four
+  // places that send one cannot drift apart.
+  const cacheControlFor = (isFallback: boolean): string => {
+    if (isFallback) {
+      return isPrivate
+        ? PRIVATE_FALLBACK_CACHE_CONTROL
+        : FALLBACK_CACHE_CONTROL;
+    }
+    return isPrivate
+      ? privateCacheControl
+      : (parsedOptions.cacheControl ?? DEFAULT_CACHE_CONTROL);
+  };
   // The schema parse already ran once at factory time, so `onError` and
   // `onComplete` are already the validated function references. Aliased into
   // locals so the outer catch (and the same-named helpers below) can read
@@ -643,12 +734,23 @@ const serveImage = async (
   try {
     let userData: ReturnType<typeof renderUserData>;
     try {
-      // `req.query` is typed by Express as `ParsedQs` (recursive string /
+      // Reading `req.query` runs the application's query parser, which can
+      // throw, so it belongs inside this `try`.
+      const query = req.query;
+      // Taken from the raw query, so a request that fails validation still
+      // gets the placeholder of the type it asked for.
+      requestedType = query.type === "avatar" ? "avatar" : "normal";
+      // Stays true when `getUserFolder` fails or refuses and the public file or
+      // a placeholder is served: another user may get something else. Without
+      // `getUserFolder`, the folder is ignored and everyone gets the same file.
+      isPrivate =
+        query.folder === "private" && parsedOptions.getUserFolder !== undefined;
+      // `query` is typed by Express as `ParsedQs` (recursive string /
       // string[] / nested object). Pass through as `unknown` and let the
       // Zod schema reject any shape that isn't a flat record of primitive
       // strings/numbers — the schema preprocesses `src` to reject arrays
       // (e.g., `?src[]=a&src[]=b`) with a clear error.
-      userData = renderUserData(req.query, {
+      userData = renderUserData(query, {
         minWidth: parsedOptions.minWidth,
         maxWidth: parsedOptions.maxWidth,
         minHeight: parsedOptions.minHeight,
@@ -778,29 +880,37 @@ const serveImage = async (
     // ------------------------------------------------------------------
     // Deterministic ETag: built BEFORE any Sharp work so `If-None-Match`
     // can short-circuit decode + resize + re-encode entirely. The key
-    // combines every input that materially affects the response bytes
-    // (src, width, height, format, quality, type, folder, parsedUserId)
-    // plus a source identifier (mtime+size for local files, URL string
-    // for remote sources). Source-identifier failures degrade to "no
-    // deterministic key available" and the pipeline falls back to the
-    // legacy buffer hash (defense in depth).
+    // combines a version, what is asked for (src, width, height, format,
+    // quality, type, folder, parsedUserId) and a source identifier
+    // (mtime+size, and the folder for a private request), which only a local
+    // file has. Without one there is no deterministic key, and the ETag is
+    // the hash of the processed buffer instead.
+    // Whether a PNG request sent `quality` changes its bytes, but not the key.
+    // It is part of the URL, and an ETag only tells the versions of one URL
+    // apart.
     // ------------------------------------------------------------------
     // `buildSourceIdentifier` swallows its own filesystem errors and returns
     // `null` when no stable key can be derived (missing file, etc.), so this
     // call cannot throw and does not need its own try/catch. The options
     // mirror what `resolveBuffer` below passes to `fetchImage`/
-    // `readLocalImage`, so the identifier this computes always matches the
-    // branch that will actually serve the bytes.
-    const sourceIdentifier = await buildSourceIdentifier(
-      userData.src,
-      baseDir,
-      {
-        websiteURL: parsedOptions.websiteURL,
-        apiRegex: parsedOptions.apiRegex,
-        apiPrefix: parsedOptions.apiPrefix,
-        maxBytes: parsedOptions.maxDownloadBytes,
-      },
-    );
+    // `readLocalImage`, so a `file:` identifier always describes the file that
+    // is read there.
+    let sourceIdentifier = await buildSourceIdentifier(userData.src, baseDir, {
+      websiteURL: parsedOptions.websiteURL,
+      apiRegex: parsedOptions.apiRegex,
+      apiPrefix: parsedOptions.apiPrefix,
+      maxBytes: parsedOptions.maxDownloadBytes,
+    });
+    // A URL says nothing about the bytes behind it. An ETag made from it would
+    // answer 304 forever, even after the image changed or its host left the
+    // allowlist.
+    if (sourceIdentifier?.startsWith("url:")) sourceIdentifier = null;
+    // `getUserFolder` can answer one URL from different folders, by a session for
+    // example. Two files with the same name, size and time must not share an
+    // ETag then, or one user's copy would be confirmed to the next.
+    if (sourceIdentifier && isPrivate) {
+      sourceIdentifier += `|${path.resolve(baseDir)}`;
+    }
 
     let etag: string | undefined;
     if (parsedOptions.etag && sourceIdentifier) {
@@ -817,18 +927,15 @@ const serveImage = async (
         },
         sourceIdentifier,
       );
-      if (req.headers["if-none-match"] === etag) {
+      if (etagMatches(req, etag)) {
         // Short-circuit BEFORE Sharp is touched at all. RFC 9110 §15.4.5: a
-        // 304 SHOULD echo the validators its 200 counterpart would have
-        // sent. This branch only ever matches a genuine deterministic ETag
-        // (a soft fallback always clears `etag`, so a client can never hold
-        // a deterministic ETag for a placeholder), so Cache-Control here is
-        // unconditionally the configured/default value.
-        res.setHeader("Vary", "Accept-Encoding");
-        res.setHeader(
-          "Cache-Control",
-          parsedOptions.cacheControl ?? DEFAULT_CACHE_CONTROL,
-        );
+        // 304 MUST carry the ETag, Cache-Control and Vary its 200 counterpart
+        // would have had. A soft fallback always clears `etag`, so a client can
+        // never hold a deterministic ETag for a placeholder, and `*` is
+        // answered without reading the file. Cache-Control here is therefore
+        // always that of an image.
+        res.vary("Accept-Encoding");
+        res.setHeader("Cache-Control", cacheControlFor(false));
         res.setHeader("ETag", etag);
         res.status(304).end();
         safeOnComplete(onComplete, {
@@ -902,12 +1009,10 @@ const serveImage = async (
     // Do not let it inherit the real-image cache profile: discard any
     // source-derived deterministic ETag so the response is keyed on the
     // actual placeholder bytes instead — the buffer-hash block below then
-    // runs unconditionally. Without this, a source that already had a
-    // pre-fetch deterministic identifier (e.g. any external URL, whose
-    // identifier is computed before the fetch is even attempted) would ship
-    // a stale ETag that names the *source*, not the placeholder that was
-    // actually sent, letting a future recovered fetch get permanently
-    // 304-locked onto the placeholder.
+    // runs unconditionally. Without this, a local file that could be stat'ed
+    // but not read would ship an ETag that names the *file*, not the
+    // placeholder that was actually sent, and a client would stay 304-locked
+    // onto the placeholder once the file can be read again.
     if (servedSoftFallback) {
       etag = undefined;
     }
@@ -923,13 +1028,14 @@ const serveImage = async (
     }
 
     let processedImage: Buffer;
+    const sharpOptions: SharpOptions = {
+      failOn: "warning",
+      limitInputPixels: parsedOptions.maxInputPixels,
+      sequentialRead: true,
+      unlimited: false,
+    };
     try {
-      let image = sharp(imageBuffer, {
-        failOn: "warning",
-        limitInputPixels: parsedOptions.maxInputPixels,
-        sequentialRead: true,
-        unlimited: false,
-      });
+      let image = sharp(imageBuffer, sharpOptions);
 
       // Peek metadata first to avoid the expensive decode for hostile inputs.
       const meta = await image.metadata();
@@ -943,12 +1049,12 @@ const serveImage = async (
       }
 
       // Re-instantiate Sharp because metadata() consumed the stream state.
-      image = sharp(imageBuffer, {
-        failOn: "warning",
-        limitInputPixels: parsedOptions.maxInputPixels,
-        sequentialRead: true,
-        unlimited: false,
-      }).rotate();
+      image = sharp(imageBuffer, sharpOptions).rotate();
+
+      // As a PNG, any image has the colour and alpha channels that Sharp expects.
+      if (meta.hasAlpha && CHANNELS_WITH_ALPHA[meta.space] !== meta.channels) {
+        image = sharp(await image.png().toBuffer(), sharpOptions);
+      }
 
       if (userData.width || userData.height) {
         const resizeOptions: ResizeOptions = {
@@ -960,10 +1066,19 @@ const serveImage = async (
         image = image.resize(resizeOptions);
       }
 
+      // Transparent parts would turn black. An image without any is unchanged.
+      if (FORMATS_WITHOUT_ALPHA.includes(outputFormat)) {
+        image = image.flatten({ background: "#ffffff" });
+      }
+
+      // For PNG, any `quality` makes Sharp reduce the image to a palette of at
+      // most 256 colours, so the default one is not passed on.
+      const lossless = outputFormat === "png" && !userData.qualityRequested;
       processedImage = await image
-        .toFormat(outputFormat as keyof FormatEnum, {
-          quality: userData.quality,
-        })
+        .toFormat(
+          outputFormat as keyof FormatEnum,
+          lossless ? {} : { quality: userData.quality },
+        )
         .toBuffer();
     } catch (err) {
       reportError(onError, err, {
@@ -976,26 +1091,21 @@ const serveImage = async (
 
     // Fallback ETag: if no deterministic source identifier was available, OR
     // the deterministic ETag was just discarded above because this response
-    // is a soft fallback, hash the processed buffer instead. This preserves
-    // the historical behavior for sources that cannot produce a stable key
-    // (e.g., missing file paths) and additionally keys every soft-fallback
-    // response on the placeholder bytes actually sent.
+    // is a soft fallback, hash the processed buffer instead. This is how an
+    // external image is revalidated, since only its bytes can tell whether it
+    // changed, and it keys every soft-fallback response on the placeholder
+    // bytes actually sent.
     if (parsedOptions.etag && !etag) {
       etag = `"${createHash("sha256").update(processedImage).digest("hex")}"`;
-      if (req.headers["if-none-match"] === etag) {
+      if (etagMatches(req, etag)) {
         // RFC 9110 §15.4.5: echo the same validators the 200 would have
         // sent. Unlike the pre-Sharp 304 above, `servedSoftFallback` is
         // already known here, so Cache-Control must track it too — otherwise
         // a recurring placeholder (e.g. a still-missing local file) would get
         // re-validated under the long-lived real-image policy instead of the
         // short fallback one it was originally served with.
-        res.setHeader("Vary", "Accept-Encoding");
-        res.setHeader(
-          "Cache-Control",
-          servedSoftFallback
-            ? FALLBACK_CACHE_CONTROL
-            : (parsedOptions.cacheControl ?? DEFAULT_CACHE_CONTROL),
-        );
+        res.vary("Accept-Encoding");
+        res.setHeader("Cache-Control", cacheControlFor(servedSoftFallback));
         res.setHeader("ETag", etag);
         res.status(304).end();
         safeOnComplete(onComplete, {
@@ -1024,19 +1134,13 @@ const serveImage = async (
       "Content-Disposition",
       `inline; filename="${asciiFilename}"; filename*=UTF-8''${encodedFilename}`,
     );
-    res.setHeader("Vary", "Accept-Encoding");
+    res.vary("Accept-Encoding");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader(
-      "Cache-Control",
-      servedSoftFallback
-        ? FALLBACK_CACHE_CONTROL
-        : (parsedOptions.cacheControl ?? DEFAULT_CACHE_CONTROL),
-    );
+    res.setHeader("Cache-Control", cacheControlFor(servedSoftFallback));
     if (etag) {
       res.setHeader("ETag", etag);
     }
-    res.setHeader("Content-Length", processedImage.length.toString());
-    res.send(processedImage);
+    sendBody(req, res, processedImage);
     safeOnComplete(onComplete, {
       src: observedSrc,
       userId: observedUserId,
@@ -1048,11 +1152,11 @@ const serveImage = async (
     });
   } catch {
     // If the success path already started flushing the response (e.g., a
-    // future streaming refactor calls `res.write` before `res.send`), we
+    // future streaming refactor calls `res.write` before `res.end`), we
     // cannot recover into a fresh fallback without tripping
     // ERR_HTTP_HEADERS_SENT. Surface to the Express error handler instead so
     // the connection is torn down cleanly. Today the happy path only flushes
-    // via `res.send` at the very end, so this guard is defence-in-depth.
+    // via `res.end` at the very end, so this guard is defence-in-depth.
     if (res.headersSent) {
       const flushedError = new Error("response already flushed");
       reportError(onError, flushedError, {
@@ -1078,10 +1182,10 @@ const serveImage = async (
         "Content-Disposition",
         `inline; filename="fallback.${fallbackFormat}"`,
       );
-      res.setHeader("Vary", "Accept-Encoding");
+      res.vary("Accept-Encoding");
       res.setHeader("X-Content-Type-Options", "nosniff");
-      res.setHeader("Cache-Control", FALLBACK_CACHE_CONTROL);
-      res.send(fallback);
+      res.setHeader("Cache-Control", cacheControlFor(true));
+      sendBody(req, res, fallback);
       // The hard-fallback path now fires onComplete too (fallback:true) so
       // every response that resolves to a 200 fires the hook exactly once —
       // previously this catch branch left onComplete silent entirely,
@@ -1115,7 +1219,7 @@ const serveImage = async (
  * @returns {function(Request, Response, NextFunction): Promise<void>} The middleware function.
  *
  * The factory eagerly validates `options` via `optionsSchema.parse` exactly
- * **once** at registration time (Task 4) so the request hot path does not
+ * **once** at registration time so the request hot path does not
  * re-run the Zod schema, refine() callbacks, regex matches, or the
  * `allowedNetworkList` trim/lowercase transform on every request. Operator
  * misconfiguration is surfaced synchronously: the eagerly-captured
@@ -1123,13 +1227,13 @@ const serveImage = async (
  * factory re-throws so the failure is loud at startup rather than silent
  * fallback noise per-request.
  *
- * The factory also eagerly resolves `options.getUserFolderRootDir` via
- * `fs.realpath` once and caches the result. Every subsequent request reuses
- * the cached realpath inside `isInsideRoot`, so the per-request containment
- * check costs zero extra filesystem syscalls on the root side. When the
- * configured root does not yet exist on disk, the factory falls back to a
- * lexical `path.resolve` so the containment check still works for lazily-
- * created trees.
+ * The first request resolves `options.getUserFolderRootDir` via `fs.realpath`
+ * and the result is cached. Every subsequent request reuses it inside
+ * `isInsideRoot`, so the per-request containment check does not resolve the
+ * root side again. Only a success is cached: while the root cannot be resolved, for
+ * example because it does not exist yet, every request tries again, and
+ * `isInsideRoot` resolves as much of its path as exists, so the check still
+ * works for lazily-created trees.
  */
 const registerServe = (
   options: PixelServeOptions,
@@ -1147,23 +1251,39 @@ const registerServe = (
     throw err;
   }
 
+  const privateCacheControl = resolvePrivateCacheControl(
+    parsedOptions.privateCacheControl,
+    parsedOptions.cacheControl,
+  );
+
   // Cached real path of the configured containment root. Populated lazily on
   // the first request that needs it so the factory itself stays synchronous
-  // (no awaits at module-load time) and the cost is paid exactly once.
+  // (no awaits at module-load time). A failure is not cached: the root may
+  // appear later, behind a symlink, and a path pinned before that would make
+  // every folder inside it look like an escape.
   let cachedRealRoot: string | undefined;
-  let cacheResolved = false;
-  let pendingResolution: Promise<string> | undefined;
+  let pendingResolution: Promise<string | undefined> | undefined;
 
-  const ensureCachedRealRoot = async (rootDir: string): Promise<string> => {
-    if (cacheResolved && cachedRealRoot !== undefined) return cachedRealRoot;
+  // Runs outside the `try` of `serveImage`, so it must never reject.
+  const ensureCachedRealRoot = async (
+    rootDir: string,
+  ): Promise<string | undefined> => {
+    if (cachedRealRoot !== undefined) return cachedRealRoot;
     // Coalesce concurrent first-request resolutions so a burst of N requests
-    // produces exactly one realpath syscall rather than N.
+    // resolves the root once here rather than N times.
     if (!pendingResolution) {
-      pendingResolution = resolveRootDir(rootDir).then((resolved) => {
-        cachedRealRoot = resolved;
-        cacheResolved = true;
-        return resolved;
-      });
+      pendingResolution = Promise.resolve()
+        .then(() => fs.realpath(path.resolve(rootDir)))
+        .then(
+          (resolved) => {
+            cachedRealRoot = resolved;
+            return resolved;
+          },
+          () => {
+            pendingResolution = undefined;
+            return undefined;
+          },
+        );
     }
     return pendingResolution;
   };
@@ -1179,7 +1299,14 @@ const registerServe = (
         parsedOptions.getUserFolderRootDir,
       );
     }
-    return serveImage(req, res, next, parsedOptions, rootForRequest);
+    return serveImage(
+      req,
+      res,
+      next,
+      parsedOptions,
+      privateCacheControl,
+      rootForRequest,
+    );
   };
 };
 

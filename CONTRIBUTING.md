@@ -16,7 +16,7 @@ Maintainers may close issues and PRs that violate these expectations.
 ```text
 pixel-serve-server/
 ├── src/                    # Source (TypeScript, strict mode)
-├── dist/                   # Build output (committed only at release)
+├── dist/                   # Build output (git-ignored)
 ├── coverage/               # Vitest coverage reports (git-ignored)
 ├── CHANGELOG.md            # Dated entries per release
 ├── MIGRATION.md            # Cross-major migration guide (1.x → 2.x)
@@ -31,7 +31,8 @@ Source files of note:
 - `src/pixel.ts` — `registerServe` + `serveImage` middleware pipeline.
 - `src/functions.ts` — `isValidPath`, `fetchImage`, `fetchFromNetwork`, plus
   SSRF helpers (`isPrivateIp`, `isPublicHost`, `resolvePinnedAddress`,
-  `buildPinnedAgents`).
+  `resolvePinnedAddresses`, `buildPinnedAgents`).
+- `src/hooks.ts` — `runHook`, the contained call of `onError` / `onComplete`.
 - `src/schema.ts` — Zod schemas (`optionsSchema`, `userDataSchema`).
 - `src/renders.ts` — input validation wrappers + dimension clamping.
 - `src/variables.ts` — constants and bundled fallback images.
@@ -40,11 +41,11 @@ Source files of note:
 
 ### Prerequisites
 
-- **Node.js >= 20** (Node 18 reached end-of-life on 2025-04-30; Sharp 0.34 and
-  Vitest 4 require Node 20+).
-- A working C/C++ toolchain for Sharp's native bindings (the prebuilt binaries
-  cover most platforms; see [Sharp's install guide](https://sharp.pixelplumbing.com/install)
-  if you hit a compilation error).
+- **Node.js 20.19+, 22.13+ or 24+** to run the lint and test tools (ESLint 10
+  and Vite 8 need it). The published package supports Node.js 20.10 and newer.
+- No compiler on common platforms: Sharp 0.35 comes as a prebuilt binary and has
+  no install script. Elsewhere, build it from source as described in
+  [Sharp's install guide](https://sharp.pixelplumbing.com/install).
 
 ### Setup
 
@@ -66,20 +67,17 @@ npm run build          # tsup → dist/
 
 ### Pre-Submit Checklist
 
-Before opening a PR, run the full suite. Every check must pass:
+Before opening a PR, run every check that CI runs. All must pass:
 
 ```bash
-npm run build
-npm test
-npm run lint
-npm run type-check
+npm run verify         # build, check-types-pack, type-check, lint, format, test
 ```
 
 `npm test` runs Vitest with coverage and enforces the thresholds below.
 
 ## Coverage Expectations
 
-`vitest.config.ts` enforces hard thresholds on every run:
+`vitest.config.mts` enforces hard thresholds on every `npm test`:
 
 | Metric     | Threshold |
 | ---------- | --------- |
@@ -104,12 +102,19 @@ behind.
   proposition includes a small dependency surface.
 - **Zod schemas stay strict** — unknown fields are rejected. New options
   belong in `optionsSchema` or `userDataSchema` with appropriate refinements.
-- **Graceful degradation.** Every error path must end in a valid fallback
-  image. The middleware does not surface stack traces or system paths to
-  clients.
-- **Observability hooks must be best-effort.** Throws inside user-supplied
-  callbacks (`onError`, `onComplete`, `idHandler`, `getUserFolder`) are
-  swallowed by the framework.
+- **Graceful degradation.** A failure while serving must end in the
+  placeholder, or in the documented default (raw `userId`, public `baseDir`).
+  Only an unreadable placeholder or an already flushed response goes to
+  `next(err)`; invalid options throw at `registerServe()`. An image response
+  never surfaces stack traces or system paths.
+- **User-supplied callbacks must not break a request.** Throws and promise
+  rejections from `onError` and `onComplete` are swallowed; those from
+  `idHandler` and `getUserFolder` are reported to `onError`. Call `onError` and
+  `onComplete` only through `runHook` (`src/hooks.ts`), which also contains a
+  rejecting `async` hook.
+- **Raise `ETAG_KEY_VERSION`** (`src/pixel.ts`) when a change makes other bytes
+  from the same file and request, an upgrade of Sharp included. Otherwise a
+  client that has the old image keeps getting a `304` for it.
 
 ## Commit Style
 
@@ -134,11 +139,10 @@ fix bug
 
 Before opening the PR, please confirm:
 
-- [ ] All four `npm run` checks pass locally (`build`, `test`, `lint`,
-      `type-check`).
+- [ ] `npm run verify` passes locally.
 - [ ] Coverage thresholds are still met (Vitest will fail the run otherwise).
-- [ ] `CHANGELOG.md` has a new dated entry summarising the change with
-      affected file paths.
+- [ ] `CHANGELOG.md` has a new entry under `[Unreleased]` summarising the
+      change with affected file paths.
 - [ ] `README.md` is updated for any user-facing change (new option, new
       behavior, new security feature).
 - [ ] `MIGRATION.md` is updated if you are introducing a breaking change for
@@ -180,15 +184,20 @@ with:
 
 ## Releasing (Maintainers Only)
 
-1. Land all PRs targeting the release.
-2. Confirm `CHANGELOG.md` has an entry for the new version.
-3. Bump `package.json` via `npm version patch|minor|major` (this creates a
-   git tag).
-4. Run the full pre-submit checklist one more time.
-5. `npm publish` against the public registry.
-6. Push tags: `git push --follow-tags`.
-7. Publish the corresponding GitHub release with the changelog entry pasted
-   into the body.
+1. Land all PRs targeting the release and confirm that `[Unreleased]` in
+   `CHANGELOG.md` describes them.
+2. Run `npm run sync`, then `npm run release:prepare -- patch|minor|major`. It
+   runs every check, bumps `package.json`, dates the `[Unreleased]` section,
+   commits on `release/vX.Y.Z` and pushes the branch. Do not run `npm version`
+   or bump by hand first: the script needs a clean, pushed `main`, and it bumps
+   again, which skips a version.
+3. On that branch, set the package's own two `version` fields in
+   `package-lock.json` to the new version and push the commit. The script does
+   not update them.
+4. Open the PR, wait for CI and merge it.
+5. Run `npm run sync`, then `npm run release:tag`. The pushed `vX.Y.Z` tag starts
+   the release workflow, which runs the checks again, publishes to npm and
+   creates the GitHub release from the changelog.
 
 ## Thank You
 

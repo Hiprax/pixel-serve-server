@@ -17,7 +17,7 @@ import type { ImageFormat, PixelServeOptions } from "./types";
  * @typedef {Object} Options
  * @property {string} baseDir - The base directory for public image files.
  * @property {function(string): string} idHandler - A function to handle user IDs.
- * @property {function(string, Request): Promise<string>} getUserFolder - Asynchronous function to retrieve user-specific folders.
+ * @property {function(Request, string): Promise<string>} getUserFolder - Asynchronous function to retrieve user-specific folders.
  * @property {string} websiteURL - The base URL of the website for internal link resolution.
  * @property {RegExp} apiRegex - Regex to parse API endpoints from URLs.
  * @property {string[]} allowedNetworkList - List of allowed network domains for external image fetching.
@@ -54,13 +54,15 @@ export const renderOptions = (options: PixelServeOptions): ParsedOptions =>
  * Result of `renderUserData`. Narrower than `ParsedUserData` (Zod-inferred):
  * `format` is guaranteed to be an `ImageFormat` (defaulting to `"jpeg"`),
  * and `quality` is guaranteed to be a number (defaulting to
- * `bounds.defaultQuality`). The remaining fields keep their Zod-inferred
+ * `bounds.defaultQuality`). `qualityRequested` tells whether that number came
+ * from the request. The remaining fields keep their Zod-inferred
  * types, so callers can drop ad-hoc `as ImageFormat` / `as ImageType`
  * casts in favor of the validated shape.
  */
 export type RenderedUserData = Omit<ParsedUserData, "format" | "quality"> & {
   format: ImageFormat;
   quality: number;
+  qualityRequested: boolean;
 };
 
 export const renderUserData = (
@@ -89,6 +91,7 @@ export const renderUserData = (
     width: clamp(parsed.width, bounds.minWidth, bounds.maxWidth),
     height: clamp(parsed.height, bounds.minHeight, bounds.maxHeight),
     quality: parsed.quality ?? bounds.defaultQuality,
+    qualityRequested: parsed.quality !== undefined,
     format: parsed.format ?? "jpeg",
   };
 };

@@ -304,4 +304,24 @@ describe("renderUserData", () => {
       expect(result.quality).toBe(80);
     });
   });
+
+  describe("whether the request sent quality", () => {
+    it.each([
+      { sent: "a number", input: { quality: 90 } },
+      { sent: "a string", input: { quality: "90" } },
+      { sent: "the value of defaultQuality", input: { quality: 80 } },
+    ])("is true for $sent", ({ input }) => {
+      expect(renderUserData(input, defaultBounds).qualityRequested).toBe(true);
+    });
+
+    it.each([
+      { sent: "nothing", input: {} },
+      { sent: "undefined", input: { quality: undefined } },
+    ])("is false for $sent, although quality is filled in", ({ input }) => {
+      const result = renderUserData(input, defaultBounds);
+
+      expect(result.qualityRequested).toBe(false);
+      expect(result.quality).toBe(80);
+    });
+  });
 });
