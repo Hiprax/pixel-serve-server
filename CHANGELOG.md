@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-24
+
 ### Added
 
 - **Add the option `privateCacheControl`, the `Cache-Control` of private images.** It applies to the images of `folder=private` requests when `getUserFolder` is configured, not to placeholders, and is used as it is. See Security below for the default. (`src/schema.ts`, `src/types.ts`, `src/pixel.ts`)
